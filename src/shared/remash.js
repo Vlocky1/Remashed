@@ -1,0 +1,135 @@
+// Remashed's music logic: how well a track's vocals fit over another track's instrumental (key, tempo,
+// where the vocals are), where vocals overlap during a transition, and what the AI is told about them.
+// Pure functions: the page, the tests and the AI prompt use the same rules.
+import { parseKey, compatibleKeys, transposeKey } from './keys.js';
+import { toBeatgrid } from './beatgrid.js';
+import { snapBar } from './automix-ai.js';
+
+const r1 = (x) => Math.round(x * 10) / 10;
+const pc = (x) => ((x % 12) + 12) % 12;
+
+/**
+ * Semitones to shift `key` (the vocals) so it sits harmonically on `target` (the instrumental):
+ * the smallest shift that lands on the same key, its relative, or a neighbour on the Camelot wheel.
+ * {shift, result, exact} or null when a key is unknown.
+ */
+export function keyShift(key, target) {
+  const k = parseKey(key); const t = parseKey(target);
+  if (!k || !t) return null;
+  let best = null;
+  for (const goal of compatibleKeys(target)) {
+    const g = parseKey(goal);
+    if (!g || g.mode !== k.mode) continue; // a shift keeps the mode
+    let s = pc(g.tonic - k.tonic); if (s > 6) s -= 12;
+    const exact = goal === target || goal.slice(0, -1) === target.slice(0, -1);
+    if (!best || Math.abs(s) < Math.abs(best.shift) || (Math.abs(s) === Math.abs(best.shift) && exact && !best.exact)) best = { shift: s, result: transposeKey(key, s), exact };
+  }
+  return best;
+}
+
+/** Tempo change (%) to play a track at another's tempo, half / double time counted. */
+export function tempoChange(bpm, targetBpm) {
+  if (!(bpm > 0) || !(targetBpm > 0)) return null;
+  let r = targetBpm / bpm;
+  while (r > 1.5) r /= 2;
+  while (r < 0.75) r *= 2;
+  return r1((r - 1) * 100);
+}
+
+/** Seconds of vocals between a and b. */
+export function vocalsIn(ranges, a, b) {
+  let s = 0;
+  for (const [x, y] of ranges ?? []) s += Math.max(0, Math.min(b, y) - Math.max(a, x));
+  return s;
+}
+
+/** Is someone singing at t? */
+export const singing = (ranges, t) => (ranges ?? []).some(([x, y]) => t >= x && t < y);
+
+/** Where the vocals come in, on bars: entry points {id: v1…, at, bar?, what} (at most 6). */
+export function vocalEntries(t, ranges) {
+  const g = toBeatgrid(t.beatgrid);
+  const out = [];
+  for (const [x, y] of ranges ?? []) {
+    if (y - x < 6) continue; // a word or two: not a verse
+    const at = g ? Math.max(0, snapBar(g, x)) : x;
+    if (out.some((p) => Math.abs(p.at - at) < 8)) continue;
+    out.push({ at: Math.round(at * 1000) / 1000, what: `vocals start (${Math.round(y - x)} s of singing)` });
+    if (out.length >= 6) break;
+  }
+  return out.map((p, i) => ({ ...p, id: `v${i + 1}` }));
+}
+
+/**
+ * How well track B's vocals fit over track A's instrumental: score 0-100 and the reasons.
+ * a, b: tracks {bpm, key}; va, vb: their vocal ranges (null: unknown).
+ */
+export function mashupFit(a, b, va, vb) {
+  const reasons = []; let score = 100;
+  const ks = keyShift(b.key, a.key);
+  if (!ks) { score -= 35; reasons.push('key unknown'); } else if (ks.shift === 0) reasons.push(ks.exact ? 'same key' : 'neighbouring key'); else {
+    score -= Math.abs(ks.shift) * 9; reasons.push(`vocals ${ks.shift > 0 ? '+' : ''}${ks.shift} semitone${Math.abs(ks.shift) > 1 ? 's' : ''}`);
+  }
+  const tc = tempoChange(b.bpm, a.bpm);
+  if (tc == null) { score -= 30; reasons.push('tempo unknown'); } else {
+    if (Math.abs(tc) > 12) score -= 60; else score -= Math.abs(tc) * 2.5;
+    reasons.push(tc === 0 ? 'same tempo' : `tempo ${tc > 0 ? '+' : ''}${tc} %`);
+  }
+  if (!vb) { score -= 40; reasons.push('no stems'); } else {
+    const sung = vocalsIn(vb, 0, 1e9);
+    if (sung < 20) { score -= 45; reasons.push('almost no vocals'); } else reasons.push(`${Math.round(sung)} s of vocals`);
+  }
+  if (va && a.duration) {
+    const free = 1 - vocalsIn(va, 0, a.duration) / a.duration;
+    if (free < 0.25) { score -= 10; reasons.push('few instrumental parts'); }
+  }
+  return { score: Math.max(0, Math.round(score)), shift: ks?.shift ?? null, tempo: tc, reasons };
+}
+
+/** The best vocals to put over `a`, among `candidates` (each {track, vocals}). */
+export function suggestMashups(a, va, candidates, n = 8) {
+  return candidates.filter((c) => c.track.id !== a.id && c.vocals) // no stems: no acapella
+    .map((c) => ({ track: c.track, ...mashupFit(a, c.track, va, c.vocals) }))
+    .filter((x) => x.score >= 35)
+    .sort((x, y) => y.score - x.score).slice(0, n);
+}
+
+/**
+ * Vocals heard at the same time during a transition (seconds), from the vocal ranges of both tracks:
+ * the outgoing one from outAt, the incoming one from inAt, both for `beats` beats. A mashup mutes the
+ * outgoing vocals: only its incoming vocals count, so no clash.
+ */
+export function vocalClash(tr, a, b, va, vb) {
+  if (!va || !vb || tr?.outAt == null || tr?.inAt == null) return null;
+  if (tr.style === 'mashup') return 0;
+  const pa = 60 / (a.bpm || 120); const pb = 60 / (b.bpm || 120);
+  const beats = tr.beats ?? 16; const len = beats * pa; // heard length, at the outgoing tempo
+  let n = 0; const steps = 64;
+  for (let i = 0; i < steps; i++) {
+    const k = (i + 0.5) / steps;
+    if (singing(va, tr.outAt + k * beats * pa) && singing(vb, tr.inAt + k * beats * pb)) n++;
+  }
+  return r1((n / steps) * len);
+}
+
+/** What the AI is told on top of Reboxed's Automix prompt: vocals, mashup entries, the best fits. */
+export function promptExtra(tracks, vocals) {
+  const info = tracks.map((t, i) => {
+    const v = vocals[i];
+    if (!v) return { i, stems: false };
+    const sung = v.filter(([x, y]) => y - x >= 4).slice(0, 16).map(([x, y]) => `${r1(x)}-${r1(y)}s`);
+    return { i, stems: true, vocals: sung, vocalEntries: vocalEntries(t, v).map((p) => `${p.id}: ${r1(p.at)}s, ${p.what}`) };
+  });
+  const fits = [];
+  tracks.forEach((a, i) => tracks.forEach((b, j) => {
+    if (i === j || !vocals[i] || !vocals[j]) return;
+    const f = mashupFit(a, b, vocals[i], vocals[j]);
+    if (f.score >= 60) fits.push(`${j} over ${i}: ${f.score}/100 (${f.reasons.join(', ')})`);
+  }));
+  return [
+    'Remashed also plays MASHUPS: the incoming track\'s vocals alone (from its stems) over the outgoing track\'s instrumental, its key shifted to fit by KEY SYNC. Propose a mashup (style "mashup") where it sounds great: both tracks have stems, the fit below is good, the incoming vocals start at the entry (use a vocal entry id v1, v2… as "in"), and the outgoing instrumental runs for the whole blend (its exit before its own outro ends). Use 32 or 64 beats for a mashup. Do not make every transition a mashup: 1 in 3 at most, the others are classic blends.',
+    'Avoid two vocals at once in a classic blend: blend where at least one of the two tracks is instrumental (vocals of each track are given in seconds).',
+    `Vocals of each track: ${JSON.stringify(info)}`,
+    fits.length ? `Good mashup fits (vocals of j over instrumental of i): ${fits.slice(0, 40).join('; ')}` : 'No good mashup fit among these tracks: classic blends only.',
+  ];
+}

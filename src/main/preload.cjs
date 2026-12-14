@@ -1,0 +1,30 @@
+// What the page may ask of the main process.
+const { contextBridge, ipcRenderer } = require('electron');
+
+const on = (channel) => (fn) => { const h = (_e, v) => fn(v); ipcRenderer.on(channel, h); return () => ipcRenderer.removeListener(channel, h); };
+
+contextBridge.exposeInMainWorld('rm', {
+  info: () => ipcRenderer.invoke('app:info'),
+  lib: {
+    load: () => ipcRenderer.invoke('lib:load'),
+    details: (ids) => ipcRenderer.invoke('lib:details', ids),
+    audio: (id, stem) => ipcRenderer.invoke('audio:read', id, stem),
+  },
+  sets: {
+    list: () => ipcRenderer.invoke('sets:list'),
+    save: (s) => ipcRenderer.invoke('sets:save', s),
+    remove: (id) => ipcRenderer.invoke('sets:remove', id),
+    dir: () => ipcRenderer.invoke('sets:dir'),
+    openFolder: () => ipcRenderer.invoke('open:folder', 'sets'),
+  },
+  ai: {
+    status: () => ipcRenderer.invoke('ai:status'),
+    configure: (o) => ipcRenderer.invoke('ai:configure', o),
+    ask: (p) => ipcRenderer.invoke('ai:ask', p),
+  },
+  mcp: { info: () => ipcRenderer.invoke('mcp:info') },
+  onRpc: on('rpc:call'),
+  rpcReply: (r) => ipcRenderer.send('rpc:reply', r),
+  openExternal: (u) => ipcRenderer.invoke('open:external', u),
+  smokeDone: (r) => ipcRenderer.send('smoke:done', r),
+});

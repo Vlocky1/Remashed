@@ -1,0 +1,49 @@
+{
+  "name": "remashed",
+  "productName": "Remashed",
+  "version": "0.1.0",
+  "description": "Mashups and transitions prepared with AI from your Reboxed stems, played live in Reboxed.",
+  "type": "module",
+  "main": "src/main/main.js",
+  "private": true,
+  "license": "UNLICENSED",
+  "author": "Matéo Leclerc",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "electron . --smoke",
+    "test": "node --test",
+    "dist": "electron-builder --win --x64",
+    "dist:dir": "electron-builder --win --x64 --dir",
+    "icon": "electron scripts/make-icon.mjs"
+  },
+  "devDependencies": {
+    "electron": "^44.8.0",
+    "electron-builder": "^26.15.3"
+  },
+  "build": {
+    "appId": "com.remashed.app",
+    "productName": "Remashed",
+    "directories": { "output": "dist", "buildResources": "build" },
+    "files": ["src/**", "package.json"],
+    "asarUnpack": ["src/mcp/**"],
+    "win": {
+      "target": [{ "target": "nsis", "arch": ["x64"] }],
+      "executableName": "Remashed",
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "Remashed-Setup-${version}.exe",
+      "deleteAppDataOnUninstall": false,
+      "runAfterFinish": true,
+      "shortcutName": "Remashed",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico"
+    },
+    "copyright": "Copyright (c) 2026 Matéo Leclerc EI"
+  }
+}

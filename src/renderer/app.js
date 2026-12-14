@@ -1,0 +1,582 @@
+// Remashed: prepare a set for Reboxed — the order, each transition and mashups (the vocals of one track
+// over the instrumental of another, from the stems Reboxed made on this computer), by hand or with AI
+// (Gemini with your key, or your own agent through MCP). Saved sets go to Reboxed as playlists.
+import { h, toast, modal } from './dom.js';
+import { Preview } from './audio.js';
+import { automixPrompt, parseAutomixPlan, mixPoints, STYLES, MASHUP_STYLES } from '../shared/automix-ai.js';
+import { keyShift, tempoChange, vocalClash, vocalEntries, suggestMashups, mashupFit, promptExtra } from '../shared/remash.js';
+import { compatibleKeys } from '../shared/keys.js';
+
+const rm = window.rm;
+const STYLE_NAMES = { fade: 'Fondu', bass_swap: 'Bass swap', filter: 'Filtre', cut: 'Cut', mashup: '✦ Mashup' };
+const BEATS = [4, 8, 16, 32, 64];
+const fmtTime = (s) => (s == null ? '—' : `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`);
+const r1 = (x) => Math.round(x * 10) / 10;
+const newId = () => `set-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+class App {
+  constructor() {
+    this.tracks = []; this.byId = new Map(); this.playlists = []; this.stemIds = {};
+    this.details = new Map(); // id -> {analysis, stems}
+    this.sets = [];
+    this.view = 'stems'; this.query = '';
+    this.set = this.emptySet();
+    this.dirty = false;
+    this.focusId = null; // the track whose instrumental the mashup lab fills
+    this.preview = new Preview(rm);
+    this.preview.onChange = () => this.renderSet();
+  }
+
+  emptySet() { return { id: newId(), name: 'Nouveau set', created: Date.now(), trackIds: [], transitions: {} }; }
+
+  async start() {
+    this.build();
+    await this.loadLibrary();
+    this.sets = await rm.sets.list().catch(() => []);
+    this.renderTree();
+    rm.onRpc((m) => this.rpc(m));
+    window.addEventListener('keydown', (e) => { if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); this.save(); } if (e.key === 'Escape') this.preview.stop(); });
+    window.addEventListener('focus', () => this.refreshSets());
+    if (new URLSearchParams(location.search).has('smoke')) this.smoke();
+  }
+
+  // ---------------------------------------------------------------- data
+  async loadLibrary() {
+    const r = await rm.lib.load();
+    this.found = r.found; this.dbDir = r.databaseDir;
+    this.tracks = r.tracks; this.byId = new Map(r.tracks.map((t) => [t.id, t])); this.playlists = r.playlists; this.stemIds = r.stems ?? {};
+    this.details.clear();
+    const n = Object.keys(this.stemIds).length;
+    this.collEl.className = `coll${r.found ? '' : ' bad'}`;
+    this.collEl.replaceChildren(...(r.found
+      ? [h('span', {}, 'Collection Reboxed : '), h('b', {}, `${r.tracks.length} morceaux`), h('span', {}, ' · '), h('b', {}, `${n} avec stems`)]
+      : [h('span', {}, 'Collection Reboxed introuvable : ouvre Reboxed une fois sur cet ordinateur.')]));
+    this.renderTree(); this.renderList(); this.renderSet();
+  }
+
+  async refreshSets() { this.sets = await rm.sets.list().catch(() => this.sets); this.renderTree(); }
+
+  /** Analyses and stems of these tracks (once each). */
+  async need(ids) {
+    const missing = [...new Set(ids)].filter((id) => !this.details.has(id) && this.byId.has(id));
+    for (let i = 0; i < missing.length; i += 100) Object.entries(await rm.lib.details(missing.slice(i, i + 100))).forEach(([id, d]) => this.details.set(id, d));
+    return ids.map((id) => this.details.get(id));
+  }
+
+  vocals(id) { return this.details.get(id)?.stems?.vocals ?? null; }
+  hasStems(id) { return !!this.stemIds[id] || !!this.details.get(id)?.stems; }
+  playable(id) { return !!this.details.get(id)?.stems?.playable; }
+  /** A track with Reboxed's analysis merged in (its grid is the analysed one when the tags had none). */
+  full(id) { const t = this.byId.get(id); const a = this.details.get(id)?.analysis; return t ? { ...t, beatgrid: t.beatgrid ?? a?.beatgrid ?? null } : null; }
+  phrases(id) { return this.details.get(id)?.analysis?.phrases ?? []; }
+
+  listTracks() {
+    let ids;
+    if (this.view === 'all') ids = this.tracks.map((t) => t.id);
+    else if (this.view === 'stems') ids = this.tracks.filter((t) => this.stemIds[t.id]).map((t) => t.id);
+    else ids = findNode(this.playlists, this.view)?.trackIds ?? [];
+    const q = this.query.trim().toLowerCase();
+    let list = ids.map((id) => this.byId.get(id)).filter(Boolean);
+    if (q) list = list.filter((t) => `${t.title} ${t.artist} ${t.genre ?? ''}`.toLowerCase().includes(q));
+    return list;
+  }
+
+  // ---------------------------------------------------------------- the set
+  pairKey(i) { return `${this.set.trackIds[i]}>${this.set.trackIds[i + 1]}`; }
+
+  /** A transition for each pair: kept when the pair stays together, else a default one. */
+  fillTransitions() {
+    const old = this.set.transitions; const out = {};
+    for (let i = 0; i + 1 < this.set.trackIds.length; i++) {
+      const k = this.pairKey(i);
+      out[k] = old[k] ?? this.defaultTransition(this.set.trackIds[i], this.set.trackIds[i + 1]);
+    }
+    this.set.transitions = out;
+  }
+
+  defaultTransition(a, b) {
+    const ta = this.full(a); const tb = this.full(b);
+    if (!ta || !tb) return { outAt: null, inAt: null, beats: 16, style: 'fade' };
+    const pa = mixPoints(ta, this.phrases(a)); const pb = mixPoints(tb, this.phrases(b));
+    const out = pa.out.find((p) => /last 32-beat/.test(p.what)) ?? pa.out.at(-1);
+    return { outAt: out?.at ?? null, inAt: pb.in[0]?.at ?? 0, beats: 32, style: 'fade' };
+  }
+
+  changed() { this.dirty = true; this.saveBtn.classList.add('dirty'); this.renderSet(); this.renderList(); this.renderLab(); }
+
+  async addToSet(id, at = this.set.trackIds.length) {
+    if (!this.byId.has(id)) return;
+    await this.need([id, ...this.set.trackIds]);
+    this.set.trackIds.splice(at, 0, id);
+    this.fillTransitions();
+    this.focusId ??= id;
+    this.changed();
+  }
+
+  removeAt(i) { this.set.trackIds.splice(i, 1); this.fillTransitions(); this.changed(); }
+  move(i, d) {
+    const j = i + d; const ids = this.set.trackIds;
+    if (j < 0 || j >= ids.length) return;
+    [ids[i], ids[j]] = [ids[j], ids[i]]; this.fillTransitions(); this.changed();
+  }
+
+  /** Put b's vocals over a's instrumental: b right after a, the transition a mashup on b's first vocals. */
+  async useMashup(a, b) {
+    await this.need([a, b]);
+    const ids = this.set.trackIds;
+    if (!ids.includes(a)) ids.push(a);
+    const ia = ids.indexOf(a);
+    const ib = ids.indexOf(b);
+    if (ib >= 0) ids.splice(ib, 1);
+    ids.splice(ids.indexOf(a) + 1, 0, b);
+    this.fillTransitions();
+    const tr = this.set.transitions[`${a}>${b}`];
+    const entry = vocalEntries(this.full(b), this.vocals(b))[0];
+    Object.assign(tr, { style: 'mashup', beats: 32, inAt: entry?.at ?? tr.inAt, why: 'mashup choisi dans le labo' });
+    this.focusId = a;
+    this.changed();
+    return ia;
+  }
+
+  /** Check a transition: mashup only with stems on both sides. */
+  checkTransition(a, b, tr) {
+    if (tr.style === 'mashup' && !(this.playable(a) && this.playable(b))) { tr.style = 'fade'; tr.why = `${tr.why ? `${tr.why} · ` : ''}mashup impossible : stems manquants`; }
+    return tr;
+  }
+
+  // ---------------------------------------------------------------- AI
+  /** The request for the AI (Gemini, or your agent through MCP). */
+  async planRequest(keepOrder = this.keepOrder) {
+    const ids = this.set.trackIds;
+    if (ids.length < 2) throw new Error('Mets au moins 2 morceaux dans le set');
+    await this.need(ids);
+    const tracks = ids.map((id) => this.full(id));
+    const vocals = ids.map((id) => (this.playable(id) ? this.vocals(id) ?? [] : null));
+    const analyses = ids.map((id) => ({ phrases: this.phrases(id) }));
+    const anyMash = vocals.filter(Boolean).length >= 2;
+    const styles = anyMash ? MASHUP_STYLES : STYLES;
+    const prompt = automixPrompt(tracks, { keepOrder, analyses, styles, extra: anyMash ? promptExtra(tracks, vocals) : [] });
+    return { prompt, tracks, vocals, analyses, styles };
+  }
+
+  /** Apply the AI's answer (JSON text) to the set. */
+  async applyPlan(text, keepOrder = this.keepOrder) {
+    const { tracks, vocals, analyses, styles } = await this.planRequest(keepOrder);
+    const extraIn = tracks.map((t, i) => vocalEntries(t, vocals[i]));
+    const plan = parseAutomixPlan(text, tracks, { keepOrder, beats: 32, analyses, styles, extraIn });
+    if (!plan.understood) throw new Error("La réponse de l'IA n'est pas lisible");
+    const ids = plan.order.map((i) => tracks[i].id);
+    const transitions = {};
+    for (const [k, v] of plan.transitions) {
+      const [ia, ib] = k.split('>').map(Number);
+      const a = tracks[ia].id; const b = tracks[ib].id;
+      const def = this.defaultTransition(a, b);
+      transitions[`${a}>${b}`] = this.checkTransition(a, b, { outAt: v.outAt ?? def.outAt, inAt: v.inAt ?? def.inAt, beats: v.beats, style: v.style, why: v.why });
+    }
+    this.set.trackIds = ids; this.set.transitions = transitions;
+    this.fillTransitions();
+    this.changed();
+    const n = Object.values(transitions).filter((t) => t.style === 'mashup').length;
+    return { transitions: Object.keys(transitions).length, mashups: n };
+  }
+
+  get aiMode() { return localStorage.getItem('ai.mode') ?? 'gemini'; }
+  get keepOrder() { return localStorage.getItem('ai.keepOrder') === '1'; }
+
+  async prepareWithAi() {
+    if (this.set.trackIds.length < 2) { toast('Mets au moins 2 morceaux dans le set (double-clic dans la liste)'); return; }
+    if (this.aiMode === 'mcp') { this.aiDialog(); return; }
+    const st = await rm.ai.status();
+    if (!st.hasKey) { this.aiDialog(); return; }
+    this.busy("L'IA prépare le set…");
+    try {
+      const { prompt } = await this.planRequest();
+      const r = await this.applyPlan(await rm.ai.ask(prompt));
+      toast(`Set préparé par Gemini : ${r.transitions} transition(s), dont ${r.mashups} mashup(s)`, { ms: 5000 });
+    } catch (err) { toast(String(err.message ?? err), { bad: true, ms: 6000 }); } finally { this.busy(null); }
+  }
+
+  async aiDialog() {
+    const st = await rm.ai.status();
+    const info = await rm.mcp.info();
+    let mode = this.aiMode;
+    const keyIn = h('input', { type: 'password', placeholder: st.hasKey ? `clé enregistrée ${st.keyHint}` : 'clé API Gemini (aistudio.google.com)' });
+    const keep = h('input', { type: 'checkbox', checked: this.keepOrder });
+    const gem = h('div', {}, h('label', {}, 'Ta clé API Gemini (gardée chiffrée sur cet ordinateur)', keyIn),
+      h('p', {}, 'Remashed envoie à Gemini ce qu\'un DJ lit à l\'écran : titres, BPM, tonalités, structure, où sont les voix. Jamais l\'audio.'));
+    const mcp = h('div', {}, h('p', {}, 'Ton agent (Claude Code ou un autre client MCP) prépare le set à la place de Gemini. Ajoute Remashed une fois :'), h('code', {}, info.command),
+      h('p', {}, 'Puis demande-lui par exemple : « Prépare mon set Remashed avec des mashups là où ça sonne bien ». Il lit le set, la même demande que Gemini, et applique son plan ici.'));
+    const segG = h('button', { onclick: () => pick('gemini') }, 'Gemini'); const segM = h('button', { onclick: () => pick('mcp') }, 'Ton agent (MCP)');
+    const pick = (m) => { mode = m; segG.classList.toggle('on', m === 'gemini'); segM.classList.toggle('on', m === 'mcp'); gem.hidden = m !== 'gemini'; mcp.hidden = m !== 'mcp'; };
+    pick(mode);
+    modal('IA du set', [h('div.seg', {}, segG, segM), gem, mcp, h('label', { style: { flexDirection: 'row', alignItems: 'center', gap: '8px' } }, keep, "Garder l'ordre du set (sinon l'IA le choisit)")], [
+      { label: 'Enregistrer', primary: true, run: async () => {
+        localStorage.setItem('ai.mode', mode); localStorage.setItem('ai.keepOrder', keep.checked ? '1' : '0');
+        if (keyIn.value.trim()) { try { await rm.ai.configure({ key: keyIn.value.trim() }); } catch (err) { toast(err.message, { bad: true }); return false; } }
+        this.renderBar();
+        return true;
+      } },
+    ]);
+  }
+
+  // ---------------------------------------------------------------- saving
+  async save() {
+    if (!this.set.trackIds.length) { toast('Le set est vide'); return null; }
+    this.set.name = this.nameIn.value.trim() || this.set.name;
+    const saved = await rm.sets.save({ ...this.set, transitions: this.cleanTransitions() });
+    this.set.created = saved.created;
+    this.dirty = false; this.saveBtn.classList.remove('dirty');
+    await this.refreshSets();
+    toast(`« ${saved.name} » enregistré : Reboxed le reçoit dans le dossier Remashed (extension REMASHED), l'Automix joue ses transitions`, { ms: 5500 });
+    return saved;
+  }
+
+  cleanTransitions() {
+    const out = {};
+    for (const [k, v] of Object.entries(this.set.transitions)) out[k] = { outAt: v.outAt, inAt: v.inAt, beats: v.beats, style: v.style, ...(v.why ? { why: v.why } : {}) };
+    return out;
+  }
+
+  async openSet(s) {
+    if (this.dirty && !confirm('Le set en cours a des changements non enregistrés. Continuer ?')) return;
+    this.set = { id: s.id, name: s.name, created: s.created, trackIds: [...s.trackIds].filter((id) => this.byId.has(id)), transitions: structuredClone(s.transitions ?? {}) };
+    await this.need(this.set.trackIds);
+    this.fillTransitions();
+    this.dirty = false; this.saveBtn.classList.remove('dirty');
+    this.focusId = this.set.trackIds[0] ?? null;
+    this.renderTree(); this.renderSet(); this.renderList(); this.renderLab();
+  }
+
+  newSet() {
+    if (this.dirty && !confirm('Le set en cours a des changements non enregistrés. Continuer ?')) return;
+    this.set = this.emptySet(); this.dirty = false; this.saveBtn.classList.remove('dirty');
+    this.renderTree(); this.renderSet(); this.renderList(); this.renderLab();
+  }
+
+  async deleteSet() {
+    if (!confirm(`Supprimer le set « ${this.set.name} » ? (La playlist déjà importée dans Reboxed reste.)`)) return;
+    await rm.sets.remove(this.set.id);
+    this.dirty = false; this.newSet(); await this.refreshSets();
+  }
+
+  // ---------------------------------------------------------------- UI
+  build() {
+    const gtoggle = (label, title, onclick, cls = '') => h(`button.gbtn${cls}`, { title, onclick }, label);
+    this.collEl = h('span.coll');
+    this.aiBtn = gtoggle('IA', "Choisir l'IA : Gemini (ta clé) ou ton agent (MCP)", () => this.aiDialog());
+    this.prepBtn = gtoggle('✦ PRÉPARER AVEC L\'IA', "L'IA choisit l'ordre, les points d'entrée et de sortie, et les mashups", () => this.prepareWithAi(), '.ai');
+    this.saveBtn = gtoggle('ENREGISTRER', 'Enregistrer le set (Ctrl+S) : Reboxed le reçoit en playlist', () => this.save(), '.primary');
+    const bar = h('div.gbar', {},
+      h('div.wordmark', {}, h('img', { src: 'assets/logo.svg', alt: '' }), h('span', {}, 're', h('b', {}, 'mash'), 'ed')),
+      this.collEl, h('div.spacer'),
+      h('div.ggroup', {}, gtoggle('↻ COLLECTION', 'Relire la collection Reboxed', () => this.loadLibrary()), gtoggle('DOSSIER DES SETS', 'Ouvrir le dossier où Reboxed lit les sets', () => rm.sets.openFolder())),
+      h('div.ggroup', {}, this.aiBtn, this.prepBtn, this.saveBtn));
+    this.treeEl = h('div.tree');
+    this.searchIn = h('input', { type: 'search', placeholder: 'Chercher…', style: { flex: 1 }, oninput: (e) => { this.query = e.target.value; this.renderList(); } });
+    this.countEl = h('span.count');
+    this.listEl = h('div.tl');
+    this.nameIn = h('input.set-name', { type: 'text', oninput: () => { this.set.name = this.nameIn.value; this.dirty = true; this.saveBtn.classList.add('dirty'); } });
+    this.setInfo = h('span.count');
+    this.setEl = h('div.set-body');
+    this.labTitle = h('span.title');
+    this.labEl = h('div.lab-list');
+    this.statusEl = h('span');
+    this.busyEl = h('span.busy');
+    document.getElementById('app').replaceChildren(h('div.app', {}, bar,
+      h('div.main', {},
+        h('div.pane', {}, h('div.tools', {}, h('span.title', {}, 'Sources')), this.treeEl),
+        h('div.pane', {}, h('div.tools', {}, this.searchIn, this.countEl), this.listEl),
+        h('div.pane.set-pane', {},
+          h('div.tools', {}, this.nameIn, this.setInfo,
+            h('button.gbtn', { title: 'Nouveau set', onclick: () => this.newSet() }, '+ NOUVEAU'),
+            h('button.gbtn', { title: 'Supprimer ce set', onclick: () => this.deleteSet() }, 'SUPPRIMER')),
+          this.setEl,
+          h('div.lab', {}, h('div.tools', {}, this.labTitle), this.labEl))),
+      h('div.status', {}, this.statusEl, h('div.spacer'), this.busyEl, h('span', {}, 'Aperçu : le tempo est calé en changeant la vitesse ; la tonalité exacte vient dans Reboxed (KEY SYNC).'))));
+    this.renderBar();
+  }
+
+  renderBar() { this.aiBtn.textContent = this.aiMode === 'mcp' ? 'IA : TON AGENT (MCP)' : 'IA : GEMINI'; }
+  busy(text) { this.busyEl.textContent = text ?? ''; this.prepBtn.disabled = !!text; }
+
+  renderTree() {
+    if (!this.treeEl) return;
+    const item = (cls, ic, name, n, active, onclick) => h(`div.tree-item${cls}${active ? '.active' : ''}`, { onclick }, h('span.ic', {}, ic), h('span.nm', {}, name), n != null ? h('span.n', {}, n) : null);
+    const nodes = [];
+    nodes.push(h('div.tree-section', {}, h('span', {}, 'Sets Remashed'), h('button', { title: 'Nouveau set', onclick: () => this.newSet() }, '+')));
+    for (const s of this.sets) nodes.push(item('.set', '◆', s.name, s.trackIds?.length ?? 0, s.id === this.set.id, () => this.openSet(s)));
+    if (!this.sets.length) nodes.push(h('div.tree-item.dim', {}, h('span.nm', {}, 'Aucun set enregistré')));
+    nodes.push(h('div.tree-section', {}, h('span', {}, 'Collection Reboxed')));
+    nodes.push(item('', '♪', 'Tous les morceaux', this.tracks.length, this.view === 'all', () => { this.view = 'all'; this.renderTree(); this.renderList(); }));
+    nodes.push(item('', '●', 'Avec stems', Object.keys(this.stemIds).length, this.view === 'stems', () => { this.view = 'stems'; this.renderTree(); this.renderList(); }));
+    nodes.push(h('div.tree-section', {}, h('span', {}, 'Playlists Reboxed')));
+    const walk = (list, depth) => {
+      for (const n of list) {
+        if (n.type === 'folder') { nodes.push(h('div.tree-item', { style: { paddingLeft: `${10 + depth * 12}px` } }, h('span.ic', {}, '▸'), h('span.nm', {}, n.name))); walk(n.children, depth + 1); } else {
+          const el = item('', '≡', n.name, n.trackIds.length, this.view === n.id, () => { this.view = n.id; this.renderTree(); this.renderList(); });
+          el.style.paddingLeft = `${10 + depth * 12}px`; nodes.push(el);
+        }
+      }
+    };
+    walk(this.playlists, 0);
+    this.treeEl.replaceChildren(...nodes);
+  }
+
+  renderList() {
+    if (!this.listEl) return;
+    const list = this.listTracks();
+    const inSet = new Set(this.set.trackIds);
+    const focusKey = this.byId.get(this.focusId)?.key;
+    const fits = new Set(focusKey ? compatibleKeys(focusKey) : []);
+    this.countEl.textContent = `${list.length} morceau${list.length > 1 ? 'x' : ''}`;
+    if (!list.length) { this.listEl.replaceChildren(h('div.empty', {}, this.found ? 'Rien ici. Les mashups demandent des stems : calcule-les dans Reboxed (clic droit sur un morceau).' : 'La collection Reboxed est introuvable.')); return; }
+    const rows = list.slice(0, 1500).map((t) => h(`tr.trk${t.id === this.focusId ? '.sel' : ''}${inSet.has(t.id) ? '.inset' : ''}`, {
+      ondblclick: () => this.addToSet(t.id), onclick: () => this.focus(t.id), title: 'Double-clic : ajouter au set · clic : voir ses mashups',
+    },
+    h('td', {}, h('button.add', { title: 'Ajouter au set', onclick: (e) => { e.stopPropagation(); this.addToSet(t.id); } }, '+')),
+    h('td', {}, t.title ?? ''), h('td', {}, t.artist ?? ''), h('td.num', {}, t.bpm ? r1(t.bpm) : ''),
+    h('td', {}, t.key ? h(`span.key${fits.has(t.key) && t.id !== this.focusId ? '.fit' : ''}`, {}, t.key) : ''),
+    h('td', { style: { textAlign: 'center' } }, this.stemIds[t.id] ? h('span.stem-dot', { title: 'Stems prêts' }) : ''),
+    h('td.num', {}, fmtTime(t.duration))));
+    const head = h('tr', {}, h('th', { style: { width: '30px' } }), h('th', {}, 'Titre'), h('th', { style: { width: '28%' } }, 'Artiste'), h('th.num', { style: { width: '52px' } }, 'BPM'), h('th', { style: { width: '50px' } }, 'Ton.'), h('th', { style: { width: '44px' } }, 'Stems'), h('th.num', { style: { width: '48px' } }, 'Durée'));
+    const scroll = this.listEl.scrollTop;
+    this.listEl.replaceChildren(h('table', {}, h('thead', {}, head), h('tbody', {}, rows)));
+    this.listEl.scrollTop = scroll;
+  }
+
+  async focus(id) {
+    this.focusId = id;
+    this.renderList();
+    await this.renderLab();
+  }
+
+  renderSet() {
+    if (!this.setEl) return;
+    const ids = this.set.trackIds;
+    if (document.activeElement !== this.nameIn) this.nameIn.value = this.set.name;
+    const mash = Object.values(this.set.transitions).filter((t) => t.style === 'mashup').length;
+    this.setInfo.textContent = `${ids.length} morceau${ids.length > 1 ? 'x' : ''} · ${mash} mashup${mash > 1 ? 's' : ''}`;
+    if (!ids.length) {
+      this.setEl.replaceChildren(h('div.empty', {}, 'Ton set est vide.', h('br'), 'Double-clique des morceaux dans la liste, ou choisis un mashup dans le labo en bas.', h('br'), "Puis ✦ PRÉPARER AVEC L'IA, ou règle chaque transition toi-même."));
+      return;
+    }
+    const out = [];
+    ids.forEach((id, i) => {
+      const t = this.byId.get(id) ?? { title: '?', artist: '' };
+      out.push(h(`div.card${id === this.focusId ? '.sel' : ''}`, { onclick: () => this.focus(id) },
+        h('span.pos', {}, i + 1),
+        h('div.t', {}, h('b', {}, t.title), h('span', {}, t.artist)),
+        h('div.meta', {}, h('span', {}, t.bpm ? `${r1(t.bpm)} BPM` : ''), t.key ? h('span.key', {}, t.key) : null, this.hasStems(id) ? h('span.stem-dot', { title: 'Stems prêts' }) : null),
+        h('div.ops', {},
+          h('button.ibtn', { title: 'Monter', onclick: (e) => { e.stopPropagation(); this.move(i, -1); } }, '↑'),
+          h('button.ibtn', { title: 'Descendre', onclick: (e) => { e.stopPropagation(); this.move(i, 1); } }, '↓'),
+          h('button.ibtn', { title: 'Retirer du set', onclick: (e) => { e.stopPropagation(); this.removeAt(i); } }, '✕')),
+        h('span')));
+      if (i + 1 < ids.length) out.push(this.transitionEl(i));
+    });
+    const scroll = this.setEl.scrollTop;
+    this.setEl.replaceChildren(...out);
+    this.setEl.scrollTop = scroll;
+  }
+
+  transitionEl(i) {
+    const a = this.set.trackIds[i]; const b = this.set.trackIds[i + 1];
+    const key = `${a}>${b}`; const tr = this.set.transitions[key];
+    const ta = this.full(a); const tb = this.full(b);
+    const pa = mixPoints(ta, this.phrases(a)); const pb = mixPoints(tb, this.phrases(b));
+    const ve = vocalEntries(tb, this.vocals(b));
+    const opt = (p, cur) => h('option', { value: p.at, selected: cur != null && Math.abs(p.at - cur) < 0.01 }, `${fmtTime(p.at)}${p.bar ? ` · mes. ${p.bar}` : ''} · ${frWhat(p.what)}`);
+    const withCur = (pts, cur) => (cur != null && !pts.some((p) => Math.abs(p.at - cur) < 0.01) ? [{ at: cur, what: 'point choisi' }, ...pts] : pts);
+    const set = (patch) => { Object.assign(tr, patch); delete tr.why; this.checkTransition(a, b, tr); this.changed(); };
+    const style = h('select.style', { onchange: (e) => set({ style: e.target.value }) }, ...Object.entries(STYLE_NAMES).map(([k, v]) => h('option', { value: k, selected: tr.style === k, disabled: k === 'mashup' && !(this.playable(a) && this.playable(b)) }, v)));
+    const beats = h('select', { title: 'Durée du mélange', onchange: (e) => set({ beats: Number(e.target.value) }) }, ...BEATS.map((n) => h('option', { value: n, selected: tr.beats === n }, `${n} temps`)));
+    const outSel = h('select', { title: 'Sortie du morceau qui part', onchange: (e) => set({ outAt: Number(e.target.value) }) }, ...withCur(pa.out, tr.outAt).map((p) => opt(p, tr.outAt)));
+    const inPts = tr.style === 'mashup' ? [...ve.map((p) => ({ ...p, what: p.what })), ...pb.in] : [...pb.in, ...ve];
+    const inSel = h('select', { title: 'Entrée du morceau qui arrive', onchange: (e) => set({ inAt: Number(e.target.value) }) }, ...withCur(inPts, tr.inAt).map((p) => opt(p, tr.inAt)));
+    const playing = this.preview.playing === key;
+    const play = h(`button.play${playing ? '.on' : ''}`, { title: 'Écouter la transition', onclick: async () => {
+      if (playing) { this.preview.stop(); return; }
+      try { await this.preview.play(key, ta, tb, tr, this.details.get(a), this.details.get(b)); } catch (err) { this.preview.stop(); toast(`Aperçu impossible : ${err.message}`, { bad: true }); }
+    } }, playing ? '■ STOP' : '▶ ÉCOUTER');
+    // badges: key, tempo, vocals heard together
+    const badges = [];
+    const ks = tr.style === 'mashup' ? keyShift(tb.key, ta.key) : null;
+    if (tr.style === 'mashup') badges.push(ks ? h(`span.badge${ks.shift === 0 ? '.ok' : Math.abs(ks.shift) <= 2 ? '.warn' : '.bad'}`, { title: 'La voix du morceau qui arrive, réglée par KEY SYNC dans Reboxed' }, ks.shift === 0 ? `Ton. ${tb.key} sur ${ta.key} ✓` : `Voix ${ks.shift > 0 ? '+' : ''}${ks.shift} demi-ton${Math.abs(ks.shift) > 1 ? 's' : ''} (KEY SYNC)`) : h('span.badge.warn', {}, 'Tonalité inconnue'));
+    else if (ta.key && tb.key) badges.push(h(`span.badge${compatibleKeys(ta.key).includes(tb.key) ? '.ok' : '.warn'}`, {}, `${ta.key} → ${tb.key}`));
+    const tc = tempoChange(tb.bpm, ta.bpm);
+    if (tc != null) badges.push(h(`span.badge${Math.abs(tc) <= 6 ? '.ok' : Math.abs(tc) <= 10 ? '.warn' : '.bad'}`, { title: 'Changement de tempo du morceau qui arrive' }, tc === 0 ? 'Même tempo' : `Tempo ${tc > 0 ? '+' : ''}${tc} %`));
+    const clash = vocalClash(tr, ta, tb, this.vocals(a), this.vocals(b));
+    if (clash != null) badges.push(clash > 2 ? h('span.badge.bad', { title: 'Les deux morceaux chantent en même temps pendant le mélange' }, `⚠ Deux voix ${Math.round(clash)} s`) : h('span.badge.ok', {}, tr.style === 'mashup' ? 'Voix de l\'un sur l\'instru de l\'autre' : 'Pas deux voix à la fois'));
+    else if (!this.vocals(a) || !this.vocals(b)) badges.push(h('span.badge', { title: 'Les voix sont connues quand Reboxed a fait les stems' }, 'Voix inconnues (pas de stems)'));
+    if (tr.style === 'mashup') { const f = mashupFit(ta, tb, this.vocals(a), this.vocals(b)); badges.push(h('span.badge.mash', {}, `Mashup ${f.score}/100`)); }
+    const strip = h('canvas.strip', { width: 600, height: 22 });
+    requestAnimationFrame(() => drawStrip(strip, tr, ta, tb, this.vocals(a), this.vocals(b)));
+    return h(`div.tr${tr.style === 'mashup' ? '.mashup' : ''}`, {},
+      h('div.row', {}, style, beats, h('span.dim', {}, 'sortie'), outSel, h('span.dim', {}, 'entrée'), inSel, play),
+      h('div.row', {}, ...badges),
+      strip,
+      tr.why ? h('div.why', {}, tr.why) : null);
+  }
+
+  async renderLab() {
+    if (!this.labEl) return;
+    const a = this.byId.get(this.focusId);
+    if (!a) { this.labTitle.replaceChildren(h('b', {}, 'LABO MASHUP'), ' — clique un morceau pour voir quelles voix vont sur son instru'); this.labEl.replaceChildren(); return; }
+    this.labTitle.replaceChildren(h('b', {}, 'LABO MASHUP'), ` — les voix qui vont sur l'instru de « ${a.title} »`);
+    const ids = Object.keys(this.stemIds).filter((id) => id !== a.id);
+    if (ids.some((id) => !this.details.has(id))) this.labEl.replaceChildren(h('div.empty', {}, `Lecture des voix de ${ids.length} morceaux avec stems… (la première fois seulement)`));
+    await this.need([a.id, ...ids.slice(0, 600)]);
+    if (this.focusId !== a.id) return;
+    if (!this.playable(a.id)) { this.labEl.replaceChildren(h('div.empty', {}, 'Ce morceau n\'a pas encore de stems : calcule-les dans Reboxed pour en faire un mashup.')); return; }
+    const cands = ids.filter((id) => this.playable(id)).map((id) => ({ track: this.full(id), vocals: this.vocals(id) ?? [] }));
+    const list = suggestMashups(this.full(a.id), this.vocals(a.id), cands, 12);
+    this.lastSuggestions = list;
+    if (!list.length) { this.labEl.replaceChildren(h('div.empty', {}, 'Aucune voix ne colle assez (tonalité, tempo) parmi les morceaux qui ont des stems.')); return; }
+    this.labEl.replaceChildren(...list.map((s) => h('div.sug', {},
+      h('span.score', { style: { '--p': `${s.score}%` } }, s.score),
+      h('div.t', {}, `${s.track.title} — ${s.track.artist ?? ''}`, h('small', {}, s.reasons.map(frReason).join(' · '))),
+      h('button.play', { title: 'Écouter ce mashup', onclick: async () => {
+        const key = `lab:${a.id}>${s.track.id}`;
+        if (this.preview.playing === key) { this.preview.stop(); return; }
+        const tb = s.track; const entry = vocalEntries(tb, this.vocals(tb.id))[0];
+        const def = this.defaultTransition(a.id, tb.id);
+        try { await this.preview.play(key, this.full(a.id), tb, { ...def, style: 'mashup', beats: 32, inAt: entry?.at ?? 0 }, this.details.get(a.id), this.details.get(tb.id)); } catch (err) { toast(`Aperçu impossible : ${err.message}`, { bad: true }); }
+      } }, '▶'),
+      h('button.gbtn', { title: 'Mettre ce mashup dans le set, juste après', onclick: () => this.useMashup(a.id, s.track.id) }, 'UTILISER'))));
+  }
+
+  // ---------------------------------------------------------------- your AI agent (MCP)
+  async rpc({ id, method, params }) {
+    try { rm.rpcReply({ id, result: await this.tool(method, params ?? {}) }); } catch (err) { rm.rpcReply({ id, error: String(err.message ?? err) }); }
+  }
+
+  summary(id) { const t = this.byId.get(id); return t && { id, title: t.title, artist: t.artist, bpm: t.bpm ? r1(t.bpm) : null, key: t.key ?? '', stems: this.hasStems(id), seconds: Math.round(t.duration ?? 0) }; }
+
+  async tool(name, p) {
+    switch (name) {
+      case 'get_set': {
+        await this.need(this.set.trackIds);
+        return {
+          name: this.set.name, saved: !this.dirty,
+          tracks: this.set.trackIds.map((id) => ({ ...this.summary(id), vocals: this.vocals(id)?.filter(([x, y]) => y - x >= 4).map(([x, y]) => `${r1(x)}-${r1(y)}s`) ?? null })),
+          transitions: this.set.trackIds.slice(0, -1).map((a, i) => {
+            const b = this.set.trackIds[i + 1]; const tr = this.set.transitions[`${a}>${b}`];
+            return { from: a, to: b, ...tr, vocalClashSeconds: vocalClash(tr, this.full(a), this.full(b), this.vocals(a), this.vocals(b)) };
+          }),
+        };
+      }
+      case 'get_collection': {
+        const walk = (list) => list.map((n) => (n.type === 'folder' ? { folder: n.name, children: walk(n.children) } : { id: n.id, playlist: n.name, tracks: n.trackIds.length }));
+        return { tracks: this.tracks.length, withStems: Object.keys(this.stemIds).length, playlists: walk(this.playlists), sets: this.sets.map((s) => ({ id: s.id, name: s.name, tracks: s.trackIds.length })) };
+      }
+      case 'get_playlist': {
+        const n = findNode(this.playlists, p.id); if (!n) throw new Error('Unknown playlist');
+        return { name: n.name, tracks: n.trackIds.slice(0, 400).map((id) => this.summary(id)).filter(Boolean) };
+      }
+      case 'search_tracks': {
+        const q = String(p.query ?? '').toLowerCase();
+        return this.tracks.filter((t) => (!p.stems || this.stemIds[t.id]) && `${t.title} ${t.artist} ${t.genre ?? ''}`.toLowerCase().includes(q)).slice(0, 50).map((t) => this.summary(t.id));
+      }
+      case 'set_tracks': {
+        const ids = (p.trackIds ?? []).filter((id) => this.byId.has(id));
+        await this.need(ids);
+        this.set.trackIds = ids; if (p.name) this.set.name = String(p.name);
+        this.fillTransitions(); this.changed();
+        return `Set: ${ids.length} tracks`;
+      }
+      case 'set_transition': {
+        const k = `${p.from}>${p.to}`; const tr = this.set.transitions[k];
+        if (!tr) throw new Error('These two tracks are not consecutive in the set');
+        await this.need([p.from, p.to]);
+        const point = (v, pts) => { if (v == null || v === '') return undefined; const f = pts.find((x) => x.id === v); return f ? f.at : Number.isFinite(Number(v)) ? Number(v) : undefined; };
+        const ta = this.full(p.from); const tb = this.full(p.to);
+        const outAt = point(p.out, mixPoints(ta, this.phrases(p.from)).out);
+        const inAt = point(p.in, [...mixPoints(tb, this.phrases(p.to)).in, ...vocalEntries(tb, this.vocals(p.to))]);
+        Object.assign(tr, { ...(p.style ? { style: p.style } : {}), ...(BEATS.includes(Number(p.beats)) ? { beats: Number(p.beats) } : {}), ...(outAt != null ? { outAt } : {}), ...(inAt != null ? { inAt } : {}), why: p.why ? String(p.why).slice(0, 160) : tr.why });
+        this.checkTransition(p.from, p.to, tr); this.changed();
+        return tr;
+      }
+      case 'suggest_mashups': {
+        const a = this.full(p.trackId); if (!a) throw new Error('Unknown track');
+        const pool = p.inSet ? this.set.trackIds : Object.keys(this.stemIds);
+        await this.need([a.id, ...pool.slice(0, 600)]);
+        const cands = pool.filter((id) => id !== a.id && this.playable(id)).map((id) => ({ track: this.full(id), vocals: this.vocals(id) ?? [] }));
+        return suggestMashups(a, this.vocals(a.id), cands, 12).map((s) => ({ ...this.summary(s.track.id), score: s.score, reasons: s.reasons }));
+      }
+      case 'plan_request': return (await this.planRequest(p.keepOrder ?? this.keepOrder)).prompt;
+      case 'apply_plan': return this.applyPlan(typeof p.plan === 'string' ? p.plan : JSON.stringify(p.plan), p.keepOrder ?? this.keepOrder);
+      case 'save_set': { if (p.name) this.set.name = String(p.name); const s = await this.save(); return s ? `Saved "${s.name}": Reboxed brings it in as a playlist (folder Remashed)` : 'Nothing to save'; }
+      default: throw new Error(`Unknown tool ${name}`);
+    }
+  }
+
+  // ---------------------------------------------------------------- smoke (fake collection, made by the main process)
+  async smoke() {
+    const steps = [];
+    const step = (name, ok, info = '') => steps.push({ name, ok: !!ok, info: String(info) });
+    try {
+      step('Reboxed collection read (tracks, playlists, which ones have stems)', this.tracks.length === 3 && Object.keys(this.stemIds).length === 2 && findNode(this.playlists, 'pl-2')?.trackIds.length === 3, `${this.tracks.length} tracks · ${Object.keys(this.stemIds).length} with stems`);
+      for (const id of ['trk-a', 'trk-b', 'trk-c']) await this.addToSet(id);
+      const vB = this.vocals('trk-b');
+      step('set built, a transition for each pair, vocals known from the stems', this.set.trackIds.length === 3 && Object.keys(this.set.transitions).length === 2 && vB?.length === 1 && this.playable('trk-a') && !this.playable('trk-c'), JSON.stringify(Object.values(this.set.transitions)[0]));
+      await this.focus('trk-a');
+      const sug = this.lastSuggestions ?? [];
+      step('mashup lab: vocals that fit the instrumental (no stems: not proposed)', sug[0]?.track.id === 'trk-b' && !sug.some((s) => s.track.id === 'trk-c') && this.labEl.querySelectorAll('.sug').length === sug.length, sug.map((s) => `${s.track.id} ${s.score}`).join(', '));
+      await this.useMashup('trk-a', 'trk-b');
+      const m = this.set.transitions['trk-a>trk-b'];
+      const fadeClash = vocalClash({ ...m, style: 'fade' }, this.full('trk-a'), this.full('trk-b'), this.vocals('trk-a'), vB);
+      step('mashup in the set: entry on the first vocals, no vocal clash; a fade is checked for clashes', m.style === 'mashup' && Math.abs(m.inAt - 3.934) < 0.01 && vocalClash(m, this.full('trk-a'), this.full('trk-b'), this.vocals('trk-a'), vB) === 0 && typeof fadeClash === 'number' && !!this.setEl.querySelector('.tr.mashup'), `inAt ${m.inAt} · fade clash ${fadeClash}`);
+      // AI plan (the same path as Gemini's answer): a mashup b over a, a cut c; a mashup onto a track without stems is refused
+      const req = await this.planRequest(true);
+      const answer = JSON.stringify({ order: [0, 1, 2], transitions: [{ from: 0, to: 1, out: 'o1', in: 'v1', beats: 32, style: 'mashup', why: 'keys fit' }, { from: 1, to: 2, beats: 16, style: 'mashup', why: 'try' }] });
+      const r = await this.applyPlan(answer, true);
+      const t2 = this.set.transitions['trk-b>trk-c'];
+      step('AI plan applied (mashup kept where both have stems, refused elsewhere)', /mashup/.test(req.prompt) && /Vocals of each track/.test(req.prompt) && r.mashups === 1 && this.set.transitions['trk-a>trk-b'].style === 'mashup' && t2.style === 'fade' && /stems manquants/.test(t2.why), `${req.prompt.length} chars · ${JSON.stringify(r)} · ${t2.why}`);
+      const len = await this.preview.play('smoke', this.full('trk-a'), this.full('trk-b'), this.set.transitions['trk-a>trk-b'], this.details.get('trk-a'), this.details.get('trk-b'));
+      await new Promise((res) => setTimeout(res, 500));
+      const playing = this.preview.ctx?.state === 'running' && this.preview.nodes.length === 8 && this.preview.cache.size >= 8;
+      this.preview.stop();
+      step('mashup preview plays from the stems (instrumental of one, vocals of the other)', playing && len > 10, `${this.preview.cache.size} buffers · ${r1(len)} s`);
+      this.nameIn.value = 'Smoke set';
+      const saved = await this.save();
+      const listed = this.sets.find((s) => s.id === saved?.id);
+      step('set saved where Reboxed reads it', listed?.app === 'Remashed' && listed.trackIds.length === 3 && listed.transitions['trk-a>trk-b']?.style === 'mashup' && !this.dirty, `${saved?.name} · ${Object.keys(listed?.transitions ?? {}).length} transitions`);
+    } catch (err) { step('smoke ran without error', false, err.stack ?? err); }
+    rm.smokeDone({ steps });
+  }
+}
+
+function findNode(nodes, id) {
+  for (const n of nodes ?? []) { if (n.id === id) return n; if (n.children) { const f = findNode(n.children, id); if (f) return f; } }
+  return null;
+}
+
+/** Reboxed's point names in French. */
+function frWhat(w) {
+  return String(w).replace(/^start of the last 32-beat phrase$/, 'dernière phrase de 32 temps').replace(/^start of the 32-beat phrase (\d+)th from the end$/, '$1e phrase avant la fin')
+    .replace(/^first bar$/, 'première mesure').replace(/ starts \((\d+) bars\)$/, ' ($1 mesures)').replace(/^vocals start \((\d+) s of singing\)$/, 'la voix commence ($1 s de chant)');
+}
+function frReason(r) {
+  return r.replace('same key', 'même tonalité').replace('neighbouring key', 'tonalité voisine').replace(/^vocals ([+-]\d+) semitones?$/, 'voix $1 demi-ton(s)').replace('same tempo', 'même tempo').replace(/^tempo /, 'tempo ')
+    .replace(/ s of vocals$/, ' s de voix').replace('no stems', 'pas de stems').replace('almost no vocals', 'presque pas de voix').replace('few instrumental parts', "peu de passages sans voix").replace('key unknown', 'tonalité inconnue').replace('tempo unknown', 'tempo inconnu');
+}
+
+/** The blend on a strip: vocals of the outgoing track (top), of the incoming one (bottom), clashes in red. */
+function drawStrip(c, tr, a, b, va, vb) {
+  const g = c.getContext('2d'); const W = c.width; const H = c.height;
+  g.clearRect(0, 0, W, H);
+  if (tr.outAt == null || tr.inAt == null) return;
+  const pa = 60 / (a.bpm || 120); const pb = 60 / (b.bpm || 120); const beats = tr.beats ?? 16;
+  const sing = (v, t) => (v ?? []).some(([x, y]) => t >= x && t < y);
+  for (let x = 0; x < W; x++) {
+    const k = x / W;
+    const sa = sing(va, tr.outAt + k * beats * pa); const sb = sing(vb, tr.inAt + k * beats * pb);
+    const muted = tr.style === 'mashup';
+    if (sa) { g.fillStyle = muted ? '#3a3a3f' : '#2f8fff'; g.fillRect(x, 2, 1, 8); }
+    if (sb) { g.fillStyle = muted ? '#ff4fa3' : '#ff7a1a'; g.fillRect(x, 12, 1, 8); }
+    if (sa && sb && !muted) { g.fillStyle = 'rgba(250,35,59,.55)'; g.fillRect(x, 0, 1, H); }
+  }
+  g.fillStyle = '#7d7d82'; g.font = '9px Segoe UI'; g.fillText('voix A', 3, 9); g.fillText('voix B', 3, 20);
+}
+
+new App().start().catch((err) => { document.getElementById('app').textContent = `Remashed n'a pas pu démarrer : ${err.message}`; console.error(err); });
