@@ -10,7 +10,8 @@ const pc = (x) => ((x % 12) + 12) % 12;
 
 /**
  * Semitones to shift `key` (the vocals) so it sits harmonically on `target` (the instrumental):
- * the smallest shift that lands on the same key, its relative, or a neighbour on the Camelot wheel.
+ * none when it is already a neighbour on the Camelot wheel, else the smallest shift onto the same key
+ * or its relative.
  * {shift, result, exact} or null when a key is unknown.
  */
 export function keyShift(key, target) {
@@ -22,6 +23,7 @@ export function keyShift(key, target) {
     if (!g || g.mode !== k.mode) continue; // a shift keeps the mode
     let s = pc(g.tonic - k.tonic); if (s > 6) s -= 12;
     const exact = goal === target || goal.slice(0, -1) === target.slice(0, -1);
+    if (!exact && s !== 0) continue; // shifted, the vocals land on the key itself (or its relative), not a neighbour
     if (!best || Math.abs(s) < Math.abs(best.shift) || (Math.abs(s) === Math.abs(best.shift) && exact && !best.exact)) best = { shift: s, result: transposeKey(key, s), exact };
   }
   return best;
@@ -60,38 +62,97 @@ export function vocalEntries(t, ranges) {
   return out.map((p, i) => ({ ...p, id: `v${i + 1}` }));
 }
 
-/**
- * How well track B's vocals fit over track A's instrumental: score 0-100 and the reasons.
- * a, b: tracks {bpm, key}; va, vb: their vocal ranges (null: unknown).
- */
-export function mashupFit(a, b, va, vb) {
-  const reasons = []; let score = 100;
-  const ks = keyShift(b.key, a.key);
-  if (!ks) { score -= 35; reasons.push('key unknown'); } else if (ks.shift === 0) reasons.push(ks.exact ? 'same key' : 'neighbouring key'); else {
-    score -= Math.abs(ks.shift) * 9; reasons.push(`vocals ${ks.shift > 0 ? '+' : ''}${ks.shift} semitone${Math.abs(ks.shift) > 1 ? 's' : ''}`);
-  }
-  const tc = tempoChange(b.bpm, a.bpm);
-  if (tc == null) { score -= 30; reasons.push('tempo unknown'); } else {
-    if (Math.abs(tc) > 12) score -= 60; else score -= Math.abs(tc) * 2.5;
-    reasons.push(tc === 0 ? 'same tempo' : `tempo ${tc > 0 ? '+' : ''}${tc} %`);
-  }
-  if (!vb) { score -= 40; reasons.push('no stems'); } else {
-    const sung = vocalsIn(vb, 0, 1e9);
-    if (sung < 20) { score -= 45; reasons.push('almost no vocals'); } else reasons.push(`${Math.round(sung)} s of vocals`);
-  }
-  if (va && a.duration) {
-    const free = 1 - vocalsIn(va, 0, a.duration) / a.duration;
-    if (free < 0.25) { score -= 10; reasons.push('few instrumental parts'); }
-  }
-  return { score: Math.max(0, Math.round(score)), shift: ks?.shift ?? null, tempo: tc, reasons };
+/** Where a mashup should start in b: the start of its longest sung part, on a bar. */
+export function mashupEntry(t, ranges) {
+  const best = longestVocal(ranges, t.bpm);
+  if (!best) return null;
+  const g = toBeatgrid(t.beatgrid);
+  return { at: Math.round((g ? Math.max(0, snapBar(g, best.start)) : best.start) * 1000) / 1000, bars: best.bars };
 }
 
-/** The best vocals to put over `a`, among `candidates` (each {track, vocals}). */
+/** Vocal ranges merged into sections (a breath of less than `gap` s does not split a verse). */
+export function vocalSections(ranges, gap = 1.5) {
+  const out = [];
+  for (const [x, y] of [...(ranges ?? [])].sort((p, q) => p[0] - q[0])) {
+    const last = out.at(-1);
+    if (last && x - last[1] < gap) last[1] = Math.max(last[1], y); else out.push([x, y]);
+  }
+  return out;
+}
+
+/** The longest sung section: {start, end, bars} (bars at the track's tempo). */
+export function longestVocal(ranges, bpm) {
+  let best = null;
+  for (const [x, y] of vocalSections(ranges)) if (!best || y - x > best.end - best.start) best = { start: x, end: y };
+  if (!best) return null;
+  return { ...best, bars: Math.round(((best.end - best.start) * (bpm || 120)) / 240) };
+}
+
+/** Sound and energy alike (Reboxed's analysis features, timbre part): 0..1, null when unknown. */
+export function vibe(a, b) {
+  const fa = Array.isArray(a.features) ? a.features : []; const fb = Array.isArray(b.features) ? b.features : [];
+  if (fa.length < 16 || fb.length < 16) return null;
+  const ta = fa.slice(12); const tb = fb.slice(12);
+  let d = 0; let na = 0; let nb = 0;
+  for (let i = 0; i < Math.min(ta.length, tb.length); i++) { d += ta[i] * tb[i]; na += ta[i] ** 2; nb += tb[i] ** 2; }
+  const cos = na && nb ? d / Math.sqrt(na * nb) : 0;
+  const energy = 1 - Math.min(1, Math.abs((fa[13] ?? 0) - (fb[13] ?? 0)) * 2.5);
+  return Math.max(0, Math.min(1, ((cos - 0.85) / 0.15) * 0.6 + energy * 0.4));
+}
+
+const plain = (s) => String(s ?? '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\(.*?\)|\[.*?\]|feat\.?.*$|ft\..*$/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+
+/**
+ * How well track B's vocals go over track A's instrumental (A's own vocals are muted, so any part of
+ * A works). Hard limits first, as a DJ would: key at most 2 semitones away (KEY SYNC beyond that
+ * sounds wrong), tempo at most 6 % away, a real sung part of 8 bars or more. Then the score (0-100):
+ * key 30, tempo 25, length of the sung part 20, same sound / energy 15, same genre 10.
+ * Returns {ok, score, shift, tempo, vocal, reasons}; ok false = not a mashup (reasons say why).
+ */
+export function mashupFit(a, b, va, vb) {
+  const reasons = [];
+  if (!vb) return { ok: false, score: 0, reasons: ['no stems'] };
+  const ks = keyShift(b.key, a.key);
+  const tc = tempoChange(b.bpm, a.bpm);
+  const vocal = longestVocal(vb, b.bpm);
+  if (!ks) return { ok: false, score: 0, reasons: ['key unknown'] };
+  if (Math.abs(ks.shift) > 2) return { ok: false, score: 0, reasons: [`vocals ${ks.shift > 0 ? '+' : ''}${ks.shift} semitones`] };
+  if (tc == null || Math.abs(tc) > 6) return { ok: false, score: 0, reasons: [tc == null ? 'tempo unknown' : `tempo ${tc > 0 ? '+' : ''}${tc} %`] };
+  if (!vocal || vocal.bars < 8) return { ok: false, score: 0, reasons: ['almost no vocals'] };
+  let score = 0;
+  score += ks.shift === 0 ? (ks.exact ? 30 : 25) : Math.abs(ks.shift) === 1 ? 18 : 10;
+  reasons.push(ks.shift === 0 ? (ks.exact ? 'same key' : 'neighbouring key') : `vocals ${ks.shift > 0 ? '+' : ''}${ks.shift} semitone${Math.abs(ks.shift) > 1 ? 's' : ''}`);
+  score += Math.round(25 * (1 - Math.abs(tc) / 6) ** 1.5);
+  reasons.push(tc === 0 ? 'same tempo' : `tempo ${tc > 0 ? '+' : ''}${tc} %`);
+  score += Math.round(20 * Math.min(1, vocal.bars / 32));
+  reasons.push(`sung part ${vocal.bars} bars`);
+  const v = vibe(a, b);
+  score += v == null ? 7 : Math.round(15 * v);
+  if (v != null) reasons.push(v >= 0.66 ? 'same sound' : v >= 0.33 ? 'close sound' : 'different sound');
+  const ga = plain(a.genre); const gb = plain(b.genre);
+  if (ga && gb && (ga === gb || ga.includes(gb) || gb.includes(ga))) { score += 10; reasons.push('same genre'); } else if (!ga || !gb) score += 4;
+  return { ok: true, score: Math.min(100, score), shift: ks.shift, tempo: tc, vocal, reasons };
+}
+
+/**
+ * The best vocals to put over `a`, among `candidates` (each {track, vocals}): only real mashups, never
+ * another version of the same title, at most 2 tracks of the same artist.
+ */
 export function suggestMashups(a, va, candidates, n = 8) {
-  return candidates.filter((c) => c.track.id !== a.id && c.vocals) // no stems: no acapella
+  const title = plain(a.title);
+  const list = candidates.filter((c) => c.track.id !== a.id && c.vocals && !(title && plain(c.track.title) === title))
     .map((c) => ({ track: c.track, ...mashupFit(a, c.track, va, c.vocals) }))
-    .filter((x) => x.score >= 35)
-    .sort((x, y) => y.score - x.score).slice(0, n);
+    .filter((x) => x.ok)
+    .sort((x, y) => y.score - x.score);
+  const perArtist = new Map(); const out = [];
+  for (const x of list) {
+    const k = plain(x.track.artist);
+    if ((perArtist.get(k) ?? 0) >= 2) continue;
+    perArtist.set(k, (perArtist.get(k) ?? 0) + 1);
+    out.push(x);
+    if (out.length >= n) break;
+  }
+  return out;
 }
 
 /**
@@ -124,7 +185,7 @@ export function promptExtra(tracks, vocals) {
   tracks.forEach((a, i) => tracks.forEach((b, j) => {
     if (i === j || !vocals[i] || !vocals[j]) return;
     const f = mashupFit(a, b, vocals[i], vocals[j]);
-    if (f.score >= 60) fits.push(`${j} over ${i}: ${f.score}/100 (${f.reasons.join(', ')})`);
+    if (f.ok && f.score >= 55) fits.push(`${j} over ${i}: ${f.score}/100 (${f.reasons.join(', ')})`);
   }));
   return [
     'Remashed also plays MASHUPS: the incoming track\'s vocals alone (from its stems) over the outgoing track\'s instrumental, its key shifted to fit by KEY SYNC. Propose a mashup (style "mashup") where it sounds great: both tracks have stems, the fit below is good, the incoming vocals start at the entry (use a vocal entry id v1, v2… as "in"), and the outgoing instrumental runs for the whole blend (its exit before its own outro ends). Use 32 or 64 beats for a mashup. Do not make every transition a mashup: 1 in 3 at most, the others are classic blends.',

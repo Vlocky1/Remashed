@@ -48,6 +48,12 @@ export class ReboxedData {
    * Which tracks have stems, quickly (folder names only, no file read): id -> true. Stems kept beside
    * each track are found when the track is opened.
    */
+  /** Is the stems folder there (a removable drive may be unplugged)? */
+  async stemsRootOk() {
+    const root = this.stemsRoot;
+    return !root || stat(root).then((x) => x.isDirectory(), () => false);
+  }
+
   async stemsIndex() {
     const names = new Set();
     for (const root of [...new Set([this.stemsRoot, join(this.databaseDir, 'stems')].filter(Boolean))]) {

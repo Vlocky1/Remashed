@@ -4,7 +4,7 @@
 import { h, toast, modal } from './dom.js';
 import { Preview } from './audio.js';
 import { automixPrompt, parseAutomixPlan, mixPoints, STYLES, MASHUP_STYLES } from '../shared/automix-ai.js';
-import { keyShift, tempoChange, vocalClash, vocalEntries, suggestMashups, mashupFit, promptExtra } from '../shared/remash.js';
+import { keyShift, tempoChange, vocalClash, vocalEntries, suggestMashups, mashupFit, mashupEntry, promptExtra } from '../shared/remash.js';
 import { compatibleKeys } from '../shared/keys.js';
 
 const rm = window.rm;
@@ -49,7 +49,8 @@ class App {
     const n = Object.keys(this.stemIds).length;
     this.collEl.className = `coll${r.found ? '' : ' bad'}`;
     this.collEl.replaceChildren(...(r.found
-      ? [h('span', {}, 'Collection Reboxed : '), h('b', {}, `${r.tracks.length} morceaux`), h('span', {}, ' · '), h('b', {}, `${n} avec stems`)]
+      ? [h('span', {}, 'Collection Reboxed : '), h('b', {}, `${r.tracks.length} morceaux`), h('span', {}, ' · '), h('b', {}, `${n} avec stems`),
+        r.stemsRootOk ? null : h('span', { style: { color: 'var(--yellow)' } }, ` · dossier des stems introuvable (${r.stemsRoot}) : branche son disque puis ↻ COLLECTION`)]
       : [h('span', {}, 'Collection Reboxed introuvable : ouvre Reboxed une fois sur cet ordinateur.')]));
     this.renderTree(); this.renderList(); this.renderSet();
   }
@@ -131,8 +132,8 @@ class App {
     ids.splice(ids.indexOf(a) + 1, 0, b);
     this.fillTransitions();
     const tr = this.set.transitions[`${a}>${b}`];
-    const entry = vocalEntries(this.full(b), this.vocals(b))[0];
-    Object.assign(tr, { style: 'mashup', beats: 32, inAt: entry?.at ?? tr.inAt, why: 'mashup choisi dans le labo' });
+    const entry = mashupEntry(this.full(b), this.vocals(b)); // its longest sung part (the chorus, mostly)
+    Object.assign(tr, { style: 'mashup', beats: entry && entry.bars >= 16 ? 64 : 32, inAt: entry?.at ?? tr.inAt, why: 'mashup choisi dans le labo' });
     this.focusId = a;
     this.changed();
     return ia;
@@ -408,7 +409,7 @@ class App {
     const clash = vocalClash(tr, ta, tb, this.vocals(a), this.vocals(b));
     if (clash != null) badges.push(clash > 2 ? h('span.badge.bad', { title: 'Les deux morceaux chantent en même temps pendant le mélange' }, `⚠ Deux voix ${Math.round(clash)} s`) : h('span.badge.ok', {}, tr.style === 'mashup' ? 'Voix de l\'un sur l\'instru de l\'autre' : 'Pas deux voix à la fois'));
     else if (!this.vocals(a) || !this.vocals(b)) badges.push(h('span.badge', { title: 'Les voix sont connues quand Reboxed a fait les stems' }, 'Voix inconnues (pas de stems)'));
-    if (tr.style === 'mashup') { const f = mashupFit(ta, tb, this.vocals(a), this.vocals(b)); badges.push(h('span.badge.mash', {}, `Mashup ${f.score}/100`)); }
+    if (tr.style === 'mashup') { const f = mashupFit(ta, tb, this.vocals(a), this.vocals(b)); badges.push(f.ok ? h('span.badge.mash', {}, `Mashup ${f.score}/100`) : h('span.badge.bad', {}, `Mashup déconseillé : ${f.reasons.map(frReason).join(', ')}`)); }
     const strip = h('canvas.strip', { width: 600, height: 22 });
     requestAnimationFrame(() => drawStrip(strip, tr, ta, tb, this.vocals(a), this.vocals(b)));
     return h(`div.tr${tr.style === 'mashup' ? '.mashup' : ''}`, {},
@@ -422,8 +423,12 @@ class App {
     if (!this.labEl) return;
     const a = this.byId.get(this.focusId);
     if (!a) { this.labTitle.replaceChildren(h('b', {}, 'LABO MASHUP'), ' — clique un morceau pour voir quelles voix vont sur son instru'); this.labEl.replaceChildren(); return; }
+    const scopeSel = h('select', { title: 'Où chercher les voix', style: { marginLeft: 'auto' }, onchange: (e) => { this.labScope = e.target.value; this.renderLab(); } },
+      h('option', { value: 'all', selected: this.labScope !== 'list' }, 'Toute la collection'), h('option', { value: 'list', selected: this.labScope === 'list' }, 'La liste affichée'));
     this.labTitle.replaceChildren(h('b', {}, 'LABO MASHUP'), ` — les voix qui vont sur l'instru de « ${a.title} »`);
-    const ids = Object.keys(this.stemIds).filter((id) => id !== a.id);
+    this.labTitle.parentElement.replaceChildren(this.labTitle, scopeSel);
+    const scope = this.labScope === 'list' ? new Set(this.listTracks().map((t) => t.id)) : null;
+    const ids = Object.keys(this.stemIds).filter((id) => id !== a.id && (!scope || scope.has(id)));
     if (ids.some((id) => !this.details.has(id))) this.labEl.replaceChildren(h('div.empty', {}, `Lecture des voix de ${ids.length} morceaux avec stems… (la première fois seulement)`));
     await this.need([a.id, ...ids.slice(0, 600)]);
     if (this.focusId !== a.id) return;
@@ -431,14 +436,14 @@ class App {
     const cands = ids.filter((id) => this.playable(id)).map((id) => ({ track: this.full(id), vocals: this.vocals(id) ?? [] }));
     const list = suggestMashups(this.full(a.id), this.vocals(a.id), cands, 12);
     this.lastSuggestions = list;
-    if (!list.length) { this.labEl.replaceChildren(h('div.empty', {}, 'Aucune voix ne colle assez (tonalité, tempo) parmi les morceaux qui ont des stems.')); return; }
+    if (!list.length) { this.labEl.replaceChildren(h('div.empty', {}, 'Aucune voix ne colle : il faut au plus 2 demi-tons et 6 % de tempo d\'écart, et au moins 8 mesures chantées.')); return; }
     this.labEl.replaceChildren(...list.map((s) => h('div.sug', {},
       h('span.score', { style: { '--p': `${s.score}%` } }, s.score),
-      h('div.t', {}, `${s.track.title} — ${s.track.artist ?? ''}`, h('small', {}, s.reasons.map(frReason).join(' · '))),
+      h('div.t', { title: `Sa voix à partir de ${fmtTime(s.vocal.start)} (${s.vocal.bars} mesures chantées) sur l'instru de « ${a.title} »` }, `${s.track.title} — ${s.track.artist ?? ''}`, h('small', {}, s.reasons.map(frReason).join(' · '))),
       h('button.play', { title: 'Écouter ce mashup', onclick: async () => {
         const key = `lab:${a.id}>${s.track.id}`;
         if (this.preview.playing === key) { this.preview.stop(); return; }
-        const tb = s.track; const entry = vocalEntries(tb, this.vocals(tb.id))[0];
+        const tb = s.track; const entry = mashupEntry(tb, this.vocals(tb.id));
         const def = this.defaultTransition(a.id, tb.id);
         try { await this.preview.play(key, this.full(a.id), tb, { ...def, style: 'mashup', beats: 32, inAt: entry?.at ?? 0 }, this.details.get(a.id), this.details.get(tb.id)); } catch (err) { toast(`Aperçu impossible : ${err.message}`, { bad: true }); }
       } }, '▶'),
@@ -558,6 +563,7 @@ function frWhat(w) {
 }
 function frReason(r) {
   return r.replace('same key', 'même tonalité').replace('neighbouring key', 'tonalité voisine').replace(/^vocals ([+-]\d+) semitones?$/, 'voix $1 demi-ton(s)').replace('same tempo', 'même tempo').replace(/^tempo /, 'tempo ')
+    .replace(/^sung part (\d+) bars$/, 'partie chantée $1 mesures').replace('same sound', 'même son').replace('close sound', 'son proche').replace('different sound', 'son différent').replace('same genre', 'même genre')
     .replace(/ s of vocals$/, ' s de voix').replace('no stems', 'pas de stems').replace('almost no vocals', 'presque pas de voix').replace('few instrumental parts', "peu de passages sans voix").replace('key unknown', 'tonalité inconnue').replace('tempo unknown', 'tempo inconnu');
 }
 

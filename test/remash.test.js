@@ -34,9 +34,24 @@ test('mashup fit ranks vocals that fit the instrumental', () => {
   const inst = { id: 'a', bpm: 124, key: '8A', duration: 200 };
   const good = { id: 'b', bpm: 124, key: '8A' }; const far = { id: 'c', bpm: 90, key: '2B' };
   const v = [[20, 90]];
-  assert.ok(mashupFit(inst, good, [[0, 10]], v).score > 90);
+  const f = mashupFit(inst, good, [[0, 10]], v);
+  assert.ok(f.ok && f.score >= 80 && f.vocal.bars === 36, JSON.stringify(f));
+  assert.equal(mashupFit(inst, { id: 'x', bpm: 124, key: '2A' }, null, v).ok, false); // 6 semitones away
+  assert.equal(mashupFit(inst, { id: 'x', bpm: 135, key: '8A' }, null, v).ok, false); // tempo +8.9 %
+  assert.equal(mashupFit(inst, { id: 'x', bpm: 124, key: '8A' }, null, [[20, 30]]).ok, false); // 5 bars sung
+  assert.equal(mashupFit(inst, good, [[0, 200]], v).score, f.score); // the instrumental's own vocals are muted: they do not count
   const list = suggestMashups(inst, [[0, 10]], [{ track: good, vocals: v }, { track: far, vocals: v }, { track: { id: 'd', bpm: 124, key: '8A' }, vocals: null }]);
   assert.deepEqual(list.map((x) => x.track.id), ['b']);
   const lines = promptExtra([inst, good], [[[0, 10]], v]);
   assert.ok(lines.join('\n').includes('1 over 0'));
+});
+
+test('no other version of the same title, 2 tracks per artist at most, genre counts', () => {
+  const a = { id: 'a', title: 'Sur ma route', artist: 'X', bpm: 125, key: '6A', genre: 'Rap FR' };
+  const v = [[10, 80]];
+  const c = (id, title, artist, genre = '') => ({ track: { id, title, artist, bpm: 125, key: '6A', genre }, vocals: v });
+  const list = suggestMashups(a, null, [c('b', 'Sur ma route (Remix)', 'Y'), c('c', 'One', 'Z'), c('d', 'Two', 'Z'), c('e', 'Three', 'Z'), c('f', 'Four', 'W', 'rap fr')]);
+  assert.ok(!list.some((x) => x.track.id === 'b'));
+  assert.equal(list.filter((x) => x.track.artist === 'Z').length, 2);
+  assert.equal(list[0].track.id, 'f');
 });

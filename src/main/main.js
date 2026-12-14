@@ -40,6 +40,7 @@ function createWindow() {
     webPreferences: { preload: join(here, 'preload.cjs'), contextIsolation: true, sandbox: true, backgroundThrottling: false },
   });
   win.removeMenu();
+  if (!smoke) win.maximize(); // full screen in a window, like Reboxed
   hardenContents(win.webContents, { log: securityLog });
   win.on('closed', () => { win = null; });
   win.loadURL(`app://rm/renderer/index.html${smoke ? '?smoke=1' : ''}`);
@@ -49,7 +50,7 @@ function registerIpc() {
   guardIpc(ipcMain, { log: securityLog });
   ipcMain.handle('app:info', () => ({ version: app.getVersion(), smoke, packaged: app.isPackaged }));
   // Reboxed's collection
-  ipcMain.handle('lib:load', async () => { const r = await data.load(); return { ...r, stems: r.found ? await data.stemsIndex() : {} }; });
+  ipcMain.handle('lib:load', async () => { const r = await data.load(); return { ...r, stems: r.found ? await data.stemsIndex() : {}, stemsRoot: data.stemsRoot, stemsRootOk: await data.stemsRootOk() }; });
   ipcMain.handle('lib:details', async (_e, ids) => {
     const out = {};
     for (const id of (Array.isArray(ids) ? ids : []).slice(0, 300)) {
