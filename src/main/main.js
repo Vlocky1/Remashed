@@ -12,6 +12,7 @@ import { AiClient } from './ai.js';
 import { ReboxedData } from './reboxed-data.js';
 import { SetStore } from './sets.js';
 import { makeFakeReboxed } from './fake-reboxed.js';
+import { Updater } from './updater.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcRoot = normalize(join(here, '..'));
@@ -49,6 +50,14 @@ function createWindow() {
 function registerIpc() {
   guardIpc(ipcMain, { log: securityLog });
   ipcMain.handle('app:info', () => ({ version: app.getVersion(), smoke, packaged: app.isPackaged }));
+  const updater = new Updater({
+    version: app.getVersion(), fetch: (url, opts) => net.fetch(url, opts), tempDir: app.getPath('temp'),
+    send: (ch, ...args) => { if (win && !win.isDestroyed()) win.webContents.send(ch, ...args); },
+    quit: () => app.quit(),
+  });
+  ipcMain.handle('update:check', () => (smoke || !app.isPackaged ? { current: app.getVersion(), latest: null, newer: false, dev: true } : updater.check()));
+  ipcMain.handle('update:download', (_e, asset) => updater.download(asset));
+  ipcMain.handle('update:install', (_e, file) => { if (smoke) return false; updater.install(file); return true; });
   // Reboxed's collection
   ipcMain.handle('lib:load', async () => { const r = await data.load(); return { ...r, stems: r.found ? await data.stemsIndex() : {}, stemsRoot: data.stemsRoot, stemsRootOk: await data.stemsRootOk() }; });
   ipcMain.handle('lib:details', async (_e, ids) => {

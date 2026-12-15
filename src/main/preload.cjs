@@ -23,6 +23,12 @@ contextBridge.exposeInMainWorld('rm', {
     ask: (p) => ipcRenderer.invoke('ai:ask', p),
   },
   mcp: { info: () => ipcRenderer.invoke('mcp:info') },
+  update: {
+    check: () => ipcRenderer.invoke('update:check'),
+    download: (asset) => ipcRenderer.invoke('update:download', asset),
+    install: (file) => ipcRenderer.invoke('update:install', file),
+    onProgress: (fn) => { const h = (_e, got, total) => fn([got, total]); ipcRenderer.on('update:progress', h); return () => ipcRenderer.removeListener('update:progress', h); },
+  },
   onRpc: on('rpc:call'),
   rpcReply: (r) => ipcRenderer.send('rpc:reply', r),
   openExternal: (u) => ipcRenderer.invoke('open:external', u),

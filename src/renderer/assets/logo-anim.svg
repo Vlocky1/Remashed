@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><style>
+.rm-l{animation:rml .6s cubic-bezier(.2,.8,.2,1) both}
+.rm-r{animation:rmr .6s cubic-bezier(.2,.8,.2,1) both}
+@keyframes rml{0%{transform:translateX(-130px);opacity:0}100%{transform:none;opacity:1}}
+@keyframes rmr{0%{transform:translateX(130px);opacity:0}100%{transform:none;opacity:1}}
+.rm-lens{transform-origin:256px 256px;animation:rme .55s cubic-bezier(.34,1.56,.64,1) .5s both}
+@keyframes rme{0%{transform:scale(.2);opacity:0;filter:brightness(2)}100%{transform:none;opacity:1;filter:none}}
+.rm-all{transform-origin:256px 256px;animation:rmk .9s ease-out .95s both}
+@keyframes rmk{0%{transform:scale(1)}12%{transform:scale(1.07)}40%{transform:scale(1)}55%{transform:scale(1.05)}85%,100%{transform:scale(1)}}</style><defs><linearGradient id="rmbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1c1c20"/><stop offset="1" stop-color="#09090b"/></linearGradient><linearGradient id="rmac" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff4fa3"/><stop offset="1" stop-color="#d6337f"/></linearGradient><linearGradient id="rmle" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#ff4fa3"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="url(#rmbg)"/><g class="rm-all"><path class="rm-lens" d="M256.0,175.3 A96,96 0 0 1 256.0,336.7 A96,96 0 0 1 256.0,175.3 Z" fill="url(#rmle)"/><g class="rm-l"><circle cx="204" cy="256" r="96" fill="none" stroke="#fff" stroke-width="44"/></g><g class="rm-r"><circle cx="308" cy="256" r="96" fill="none" stroke="url(#rmac)" stroke-width="44"/></g><g class="rm-l rm-o"><path d="M187.3,161.5 A96,96 0 0 1 282.6,200.9" fill="none" stroke="#fff" stroke-width="44"/></g></g></svg>

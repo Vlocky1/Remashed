@@ -18,6 +18,7 @@ export function isTrustedUrl(url) {
 export function externalOk(url) {
   const u = String(url ?? '');
   return /^https:\/\/reboxed\.github\.io\/[^\s]*$/.test(u)
+    || /^https:\/\/github\.com\/(Reboxed\/remashed|Vlocky1\/Remashed)(\/[^\s]*)?$/.test(u)
     || u === 'https://aistudio.google.com/apikey'
     || /^https:\/\/([a-z0-9-]+\.)*dodopayments\.com\/[^\s]*$/.test(u)
     || /^https:\/\/(www\.)?(ko-fi\.com|buymeacoffee\.com)\/[\w.-]+\/?$/.test(u);

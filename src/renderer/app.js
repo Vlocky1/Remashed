@@ -6,12 +6,15 @@ import { Preview } from './audio.js';
 import { automixPrompt, parseAutomixPlan, mixPoints, STYLES, MASHUP_STYLES } from '../shared/automix-ai.js';
 import { keyShift, tempoChange, vocalClash, vocalEntries, suggestMashups, mashupFit, mashupEntry, promptExtra } from '../shared/remash.js';
 import { compatibleKeys } from '../shared/keys.js';
+import { playIntro } from './intro.js';
 
 const rm = window.rm;
 const STYLE_NAMES = { fade: 'Fondu', bass_swap: 'Bass swap', filter: 'Filtre', cut: 'Cut', mashup: '✦ Mashup' };
 const BEATS = [4, 8, 16, 32, 64];
 const fmtTime = (s) => (s == null ? '—' : `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`);
 const r1 = (x) => Math.round(x * 10) / 10;
+const CFG_KEY = 'remashed.cfg';
+const UPDATE_EVERY = 30 * 60 * 1000;
 const newId = () => `set-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 
 class App {
@@ -25,12 +28,20 @@ class App {
     this.focusId = null; // the track whose instrumental the mashup lab fills
     this.preview = new Preview(rm);
     this.preview.onChange = () => this.renderSet();
+    this.cfg = { intro: true, checkUpdates: true, ...JSON.parse(localStorage.getItem(CFG_KEY) || '{}') };
+    this.update = null; this.version = '';
   }
+
+  setCfg(c) { Object.assign(this.cfg, c); localStorage.setItem(CFG_KEY, JSON.stringify(this.cfg)); }
 
   emptySet() { return { id: newId(), name: 'Nouveau set', created: Date.now(), trackIds: [], transitions: {} }; }
 
   async start() {
+    const smoke = new URLSearchParams(location.search).has('smoke');
+    if (!smoke && this.cfg.intro) playIntro({ word: ['re', 'mash', 'ed'] });
     this.build();
+    rm.info().then((i) => { this.version = i.version; this.paintVersion(); });
+    if (!smoke && this.cfg.checkUpdates) { this.checkUpdate(); setInterval(() => { if (!this.update?.newer) this.checkUpdate(); }, UPDATE_EVERY); }
     await this.loadLibrary();
     this.sets = await rm.sets.list().catch(() => []);
     this.renderTree();
@@ -197,6 +208,60 @@ class App {
     } catch (err) { toast(String(err.message ?? err), { bad: true, ms: 6000 }); } finally { this.busy(null); }
   }
 
+  // ---------------------------------------------------------------- settings and updates
+  settings() {
+    const intro = h('input', { type: 'checkbox', checked: this.cfg.intro });
+    const auto = h('input', { type: 'checkbox', checked: this.cfg.checkUpdates });
+    const u = this.update;
+    const body = h('div.settings', {},
+      h('h4', {}, 'Apparence'),
+      h('label.check', {}, intro, ' Animation au démarrage (le logo qui se dessine à l\'ouverture)'),
+      h('h4', {}, 'IA'),
+      h('div.row', {}, h('span', {}, 'Gemini (ta clé) ou ton agent (MCP)'), h('button', { onclick: () => this.aiDialog() }, 'Choisir l\'IA…')),
+      h('h4', {}, 'Mises à jour'),
+      h('div.row', {}, h('span', {}, `Remashed ${this.version}`), h('button.upd-btn', { onclick: () => this.updateClick() }, u?.newer ? `Installer ${u.latest}` : 'Chercher une mise à jour')),
+      h('label.check', {}, auto, ' Chercher au démarrage (puis toutes les 30 minutes)'),
+      h('h4', {}, 'Dossiers'),
+      h('div.row', {}, h('span', {}, 'Les sets que Reboxed lit'), h('button', { onclick: () => rm.sets.openFolder() }, 'Ouvrir le dossier')));
+    return modal('Paramètres', body, [{ label: 'Appliquer', primary: true, run: () => { this.setCfg({ intro: intro.checked, checkUpdates: auto.checked }); toast('Paramètres enregistrés'); } }]);
+  }
+
+  /** Ask GitHub for a newer Remashed. `manual`: say the result even when there is nothing new. */
+  async checkUpdate(manual = false) {
+    this.verBtn.disabled = true;
+    const u = await rm.update.check().catch((err) => ({ error: err.message }));
+    this.verBtn.disabled = false;
+    this.update = u;
+    this.paintVersion();
+    if (manual) {
+      if (u?.error) toast(`Vérification impossible : ${u.error}`, { bad: true });
+      else if (u?.dev) toast('Version lancée depuis le code : les mises à jour viennent avec l\'appli installée');
+      else if (!u?.newer) toast(`Remashed ${u?.current ?? ''} est à jour`);
+    } else if (u?.newer) toast(`Remashed ${u.latest} est sorti : bouton MISE À JOUR en haut à droite`, { ms: 8000 });
+    return u;
+  }
+
+  paintVersion() {
+    const u = this.update;
+    const v = u?.current ?? this.version ?? '';
+    this.verBtn.classList.toggle('primary', !!u?.newer);
+    this.verBtn.textContent = u?.newer ? `⤓ MISE À JOUR ${u.latest}` : `v${v}`;
+    this.verBtn.title = u?.newer ? `Remashed ${u.latest} est sorti : le télécharger et l'installer (Remashed redémarre)` : 'Chercher une nouvelle version';
+  }
+
+  async updateClick() {
+    const u = this.update?.newer ? this.update : await this.checkUpdate(true);
+    if (!u?.newer) return;
+    this.verBtn.disabled = true; this.verBtn.textContent = 'Téléchargement…';
+    const off = rm.update.onProgress?.(([got, total] = []) => { if (total) this.verBtn.textContent = `Téléchargement ${Math.round((got / total) * 100)} %`; });
+    try {
+      const file = await rm.update.download(u.asset);
+      this.verBtn.textContent = 'Installation…';
+      await rm.update.install(file);
+    } catch (err) { this.verBtn.disabled = false; this.paintVersion(); toast(`Mise à jour : ${err.message}`, { bad: true }); }
+    off?.();
+  }
+
   async aiDialog() {
     const st = await rm.ai.status();
     const info = await rm.mcp.info();
@@ -266,12 +331,15 @@ class App {
     this.collEl = h('span.coll');
     this.aiBtn = gtoggle('IA', "Choisir l'IA : Gemini (ta clé) ou ton agent (MCP)", () => this.aiDialog());
     this.prepBtn = gtoggle('✦ PRÉPARER AVEC L\'IA', "L'IA choisit l'ordre, les points d'entrée et de sortie, et les mashups", () => this.prepareWithAi(), '.ai');
+    this.verBtn = h('button.gbtn.ver', { title: 'Chercher une nouvelle version', onclick: () => this.updateClick() }, 'v…');
+    this.setBtn = gtoggle('PARAMÈTRES', 'Animation au démarrage, IA, mises à jour', () => this.settings());
     this.saveBtn = gtoggle('ENREGISTRER', 'Enregistrer le set (Ctrl+S) : Reboxed le reçoit en playlist', () => this.save(), '.primary');
     const bar = h('div.gbar', {},
       h('div.wordmark', {}, h('img', { src: 'assets/logo.svg', alt: '' }), h('span', {}, 're', h('b', {}, 'mash'), 'ed')),
       this.collEl, h('div.spacer'),
       h('div.ggroup', {}, gtoggle('↻ COLLECTION', 'Relire la collection Reboxed', () => this.loadLibrary()), gtoggle('DOSSIER DES SETS', 'Ouvrir le dossier où Reboxed lit les sets', () => rm.sets.openFolder())),
-      h('div.ggroup', {}, this.aiBtn, this.prepBtn, this.saveBtn));
+      h('div.ggroup', {}, this.aiBtn, this.prepBtn, this.saveBtn),
+      h('div.ggroup', {}, this.setBtn, this.verBtn));
     this.treeEl = h('div.tree');
     this.searchIn = h('input', { type: 'search', placeholder: 'Chercher…', style: { flex: 1 }, oninput: (e) => { this.query = e.target.value; this.renderList(); } });
     this.countEl = h('span.count');
@@ -520,6 +588,22 @@ class App {
     const steps = [];
     const step = (name, ok, info = '') => steps.push({ name, ok: !!ok, info: String(info) });
     try {
+      // the launch intro, the settings and the version button
+      const intro = playIntro({ word: ['re', 'mash', 'ed'], ms: 60000 });
+      await new Promise((r) => setTimeout(r, 250));
+      const introOk = !!intro && intro.querySelector('.intro-logo')?.getAttribute('src') === 'assets/logo-anim.svg' && intro.textContent === 'remashed';
+      intro?.dispatchEvent(new PointerEvent('pointerdown'));
+      await new Promise((r) => setTimeout(r, 600));
+      step('launch intro shows the logo, a click removes it', introOk && !document.querySelector('.intro'), `intro ${introOk}`);
+      const dlg = this.settings();
+      const texts = dlg.box.textContent;
+      const settingsOk = /Animation au démarrage/.test(texts) && /Mises à jour/.test(texts) && !!dlg.box.querySelector('.upd-btn');
+      dlg.box.querySelector('input[type=checkbox]').checked = false;
+      [...dlg.box.querySelectorAll('button')].find((b) => b.textContent === 'Appliquer').click();
+      const introSaved = JSON.parse(localStorage.getItem(CFG_KEY) || '{}').intro === false;
+      this.setCfg({ intro: true });
+      const u = await this.checkUpdate();
+      step('settings: launch animation saved, update button; version button in the top bar', settingsOk && introSaved && !document.querySelector('.overlay') && /^v\d/.test(this.verBtn.textContent) && u?.dev, `${this.verBtn.textContent} · saved ${introSaved}`);
       step('Reboxed collection read (tracks, playlists, which ones have stems)', this.tracks.length === 3 && Object.keys(this.stemIds).length === 2 && findNode(this.playlists, 'pl-2')?.trackIds.length === 3, `${this.tracks.length} tracks · ${Object.keys(this.stemIds).length} with stems`);
       for (const id of ['trk-a', 'trk-b', 'trk-c']) await this.addToSet(id);
       const vB = this.vocals('trk-b');

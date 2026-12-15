@@ -1,7 +1,7 @@
 {
   "name": "remashed",
   "productName": "Remashed",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Mashups and transitions prepared with AI from your Reboxed stems, played live in Reboxed.",
   "type": "module",
   "main": "src/main/main.js",
@@ -17,7 +17,7 @@
     "icon": "electron scripts/make-icon.mjs"
   },
   "devDependencies": {
-    "electron": "^44.8.0",
+    "electron": "^44.12.2",
     "electron-builder": "^26.15.3"
   },
   "build": {
