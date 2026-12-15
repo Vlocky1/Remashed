@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { guardIpc, hardenContents, hardenSession } from './security.js';
+import { externalOk, guardIpc, hardenContents, hardenSession } from './security.js';
 import { RpcServer } from './rpc.js';
 import { AiClient } from './ai.js';
 import { ReboxedData } from './reboxed-data.js';
@@ -84,7 +84,7 @@ function registerIpc() {
     if (error) p.reject(new Error(error)); else p.resolve(result);
   });
   ipcMain.handle('mcp:info', () => mcpInfo());
-  ipcMain.handle('open:external', (_e, url) => { if (/^https:\/\//.test(String(url))) shell.openExternal(String(url)); });
+  ipcMain.handle('open:external', (_e, url) => { const ok = externalOk(url); if (ok) shell.openExternal(String(url)); return ok; });
   ipcMain.handle('open:folder', (_e, which) => { if (which === 'sets') shell.openPath(sets.dir); });
   ipcMain.on('smoke:done', (_e, report) => finishSmoke(report));
 }

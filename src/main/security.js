@@ -14,6 +14,15 @@ export function isTrustedUrl(url) {
   }
 }
 
+/** May this address open in the browser? Known https pages only: Reboxed's site, where the Gemini key is made, the shop (Dodo) and donations. */
+export function externalOk(url) {
+  const u = String(url ?? '');
+  return /^https:\/\/reboxed\.github\.io\/[^\s]*$/.test(u)
+    || u === 'https://aistudio.google.com/apikey'
+    || /^https:\/\/([a-z0-9-]+\.)*dodopayments\.com\/[^\s]*$/.test(u)
+    || /^https:\/\/(www\.)?(ko-fi\.com|buymeacoffee\.com)\/[\w.-]+\/?$/.test(u);
+}
+
 /** URL of the frame that sent an IPC message (the top page's URL as a fallback). */
 const senderUrl = (event) => event?.senderFrame?.url || event?.sender?.getURL?.() || '';
 

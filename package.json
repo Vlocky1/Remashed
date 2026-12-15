@@ -23,11 +23,26 @@
   "build": {
     "appId": "com.remashed.app",
     "productName": "Remashed",
-    "directories": { "output": "dist", "buildResources": "build" },
-    "files": ["src/**", "package.json"],
-    "asarUnpack": ["src/mcp/**"],
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "src/mcp/**"
+    ],
     "win": {
-      "target": [{ "target": "nsis", "arch": ["x64"] }],
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "executableName": "Remashed",
       "icon": "build/icon.ico"
     },
@@ -44,6 +59,15 @@
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico"
     },
-    "copyright": "Copyright (c) 2026 Matéo Leclerc EI"
+    "copyright": "Copyright (c) 2026 Matéo Leclerc EI",
+    "electronFuses": {
+      "runAsNode": true,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": false
+    }
   }
 }
