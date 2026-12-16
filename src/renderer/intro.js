@@ -1,4 +1,5 @@
-// The launch intro: the logo draws itself (assets/logo-anim.svg), the name rises, then the window shows
+// The launch intro: the logo draws itself (assets/logo-anim.webp: an animated WebP plays off the main thread, so it stays
+// smooth while the app starts; the rest only moves with transform / opacity), the name rises, then the window shows
 // (about 1.8 s, a click skips it). Turned off in the settings, and when the system asks for less motion.
 
 /** @param {{word: [string, string, string], ms?: number}} o @returns {HTMLElement|null} */
@@ -8,7 +9,7 @@ export function playIntro({ word, ms = 1750 }) {
   el.className = 'intro';
   el.setAttribute('aria-hidden', 'true');
   const glow = document.createElement('div'); glow.className = 'intro-glow';
-  const logo = document.createElement('img'); logo.className = 'intro-logo'; logo.src = 'assets/logo-anim.svg'; logo.alt = '';
+  const logo = document.createElement('img'); logo.className = 'intro-logo'; logo.src = 'assets/logo-anim.webp'; logo.alt = '';
   const name = document.createElement('div'); name.className = 'intro-word';
   const mid = document.createElement('b'); mid.textContent = word[1];
   name.append(word[0], mid, word[2]);
