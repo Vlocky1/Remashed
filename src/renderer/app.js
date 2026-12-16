@@ -591,7 +591,7 @@ class App {
       // the launch intro, the settings and the version button
       const intro = playIntro({ word: ['re', 'mash', 'ed'], ms: 60000 });
       await new Promise((r) => setTimeout(r, 250));
-      const introOk = !!intro && intro.querySelector('.intro-logo')?.getAttribute('src') === 'assets/logo-anim.svg' && intro.textContent === 'remashed';
+      const introOk = !!intro && intro.querySelector('.intro-logo')?.getAttribute('src') === 'assets/logo-anim.webp' && intro.textContent === 'remashed';
       intro?.dispatchEvent(new PointerEvent('pointerdown'));
       await new Promise((r) => setTimeout(r, 600));
       step('launch intro shows the logo, a click removes it', introOk && !document.querySelector('.intro'), `intro ${introOk}`);

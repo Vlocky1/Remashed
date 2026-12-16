@@ -1,7 +1,7 @@
 {
   "name": "remashed",
   "productName": "Remashed",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Mashups and transitions prepared with AI from your Reboxed stems, played live in Reboxed.",
   "type": "module",
   "main": "src/main/main.js",
