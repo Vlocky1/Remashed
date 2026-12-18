@@ -7,6 +7,8 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { externalOk, guardIpc, hardenContents, hardenSession } from './security.js';
+import { Deezer } from './deezer.js';
+import { Voice } from './voice.js';
 import { RpcServer } from './rpc.js';
 import { AiClient } from './ai.js';
 import { ReboxedData } from './reboxed-data.js';
@@ -17,12 +19,13 @@ import { Updater } from './updater.js';
 const here = dirname(fileURLToPath(import.meta.url));
 const srcRoot = normalize(join(here, '..'));
 const smoke = process.argv.includes('--smoke');
+const djtest = !smoke && process.argv.includes('--djtest') && !!process.env.REMASHED_DJTEST_OUT; // dev only: see app.djTest()
 const appDir = join(app.getPath('appData'), smoke ? 'Remashed-smoke' : 'Remashed');
 app.setPath('userData', appDir);
 if (process.platform === 'win32') app.setAppUserModelId('com.remashed.app');
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }]);
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' };
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp' };
 
 async function serveApp(request) {
   const url = new URL(request.url);
@@ -41,15 +44,16 @@ function createWindow() {
     webPreferences: { preload: join(here, 'preload.cjs'), contextIsolation: true, sandbox: true, backgroundThrottling: false },
   });
   win.removeMenu();
+  if (djtest) win.webContents.on('console-message', (e) => process.stderr.write(`[page] ${e.message}\n`));
   if (!smoke) win.maximize(); // full screen in a window, like Reboxed
   hardenContents(win.webContents, { log: securityLog });
   win.on('closed', () => { win = null; });
-  win.loadURL(`app://rm/renderer/index.html${smoke ? '?smoke=1' : ''}`);
+  win.loadURL(`app://rm/renderer/index.html${smoke ? '?smoke=1' : djtest && !app.isPackaged ? '?djtest=1' : ''}`);
 }
 
 function registerIpc() {
   guardIpc(ipcMain, { log: securityLog });
-  ipcMain.handle('app:info', () => ({ version: app.getVersion(), smoke, packaged: app.isPackaged }));
+  ipcMain.handle('app:info', () => ({ version: app.getVersion(), smoke, packaged: app.isPackaged, djtestSeconds: djtest ? Number(process.env.REMASHED_DJTEST_SECONDS || 200) : 0 }));
   const updater = new Updater({
     version: app.getVersion(), fetch: (url, opts) => net.fetch(url, opts), tempDir: app.getPath('temp'),
     send: (ch, ...args) => { if (win && !win.isDestroyed()) win.webContents.send(ch, ...args); },
@@ -73,6 +77,15 @@ function registerIpc() {
     const b = await data.audio(String(id), stem ? String(stem) : null);
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
   });
+  ipcMain.handle('lib:artwork', async (_e, id) => { const b = await data.artwork(String(id)).catch(() => null); return b ? `data:image/jpeg;base64,${b.toString('base64')}` : null; });
+  // the DJ: artists that go together (Deezer's public API, artist names only)
+  const deezer = new Deezer(join(appDir, 'deezer.json'), (url, opts) => net.fetch(url, opts));
+  // the DJ's voice (Windows voices, offline): one PowerShell kept open, started on first use
+  const voice = new Voice(appDir);
+  app.on('will-quit', () => voice.stop());
+  ipcMain.handle('voice:list', () => voice.list().catch(() => []));
+  ipcMain.handle('voice:say', async (_e, text, name, rate) => { const b = await voice.say(String(text ?? ''), name ? String(name) : null, Number(rate) || 0); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); });
+  ipcMain.handle('dj:related', (_e, name) => (smoke ? [] : deezer.related(String(name ?? '').slice(0, 120)).catch(() => [])));
   // sets
   ipcMain.handle('sets:list', () => sets.list());
   ipcMain.handle('sets:save', (_e, set) => sets.save(set));
@@ -96,6 +109,9 @@ function registerIpc() {
   ipcMain.handle('open:external', (_e, url) => { const ok = externalOk(url); if (ok) shell.openExternal(String(url)); return ok; });
   ipcMain.handle('open:folder', (_e, which) => { if (which === 'sets') shell.openPath(sets.dir); });
   ipcMain.on('smoke:done', (_e, report) => finishSmoke(report));
+  // dev only (--djtest): the DJ on the real collection, its sound written to REMASHED_DJTEST_OUT
+  if (djtest) ipcMain.handle('dev:shot', async (_e, name) => writeFile(join(process.env.REMASHED_DJTEST_OUT, String(name).replace(/[^\w.-]/g, '_')), (await win.webContents.capturePage()).toPNG()));
+  if (djtest) ipcMain.handle('dev:write', (_e, name, bytes) => writeFile(join(process.env.REMASHED_DJTEST_OUT, String(name).replace(/[^\w.-]/g, '_')), Buffer.from(bytes)));
 }
 
 /** The command that adds Remashed to Claude Code (or any MCP client). */

@@ -1,8 +1,8 @@
 {
   "name": "remashed",
   "productName": "Remashed",
-  "version": "0.2.1",
-  "description": "Mashups and transitions prepared with AI from your Reboxed stems, played live in Reboxed.",
+  "version": "0.3.0",
+  "description": "A DJ that plays your Reboxed collection, with mashups from your stems.",
   "type": "module",
   "main": "src/main/main.js",
   "private": true,

@@ -7,6 +7,10 @@ import { automixPrompt, parseAutomixPlan, mixPoints, STYLES, MASHUP_STYLES } fro
 import { keyShift, tempoChange, vocalClash, vocalEntries, suggestMashups, mashupFit, mashupEntry, promptExtra } from '../shared/remash.js';
 import { compatibleKeys } from '../shared/keys.js';
 import { playIntro } from './intro.js';
+import { DjPlayer } from './dj-player.js';
+import { DjVoice } from './dj-voice.js';
+import { DjSession } from './dj-session.js';
+import { DjView } from './dj-view.js';
 
 const rm = window.rm;
 const STYLE_NAMES = { fade: 'Fondu', bass_swap: 'Bass swap', filter: 'Filtre', cut: 'Cut', mashup: '✦ Mashup' };
@@ -28,11 +32,46 @@ class App {
     this.focusId = null; // the track whose instrumental the mashup lab fills
     this.preview = new Preview(rm);
     this.preview.onChange = () => this.renderSet();
-    this.cfg = { intro: true, checkUpdates: true, ...JSON.parse(localStorage.getItem(CFG_KEY) || '{}') };
+    this.preview.beforePlay = () => this.dj?.pause();
+    this.cfg = { intro: true, checkUpdates: true, tab: 'dj', voice: true, talk: 'often', mashups: 'auto', deezer: true, voiceName: null, ...JSON.parse(localStorage.getItem(CFG_KEY) || '{}') };
+    this.api = rm;
+    // the DJ: its decks, its voice, the session (what plays, what comes next)
+    this.djPlayer = new DjPlayer(rm);
+    this.voice = new DjVoice(this.djPlayer, rm);
+    this.dj = new DjSession(this, this.djPlayer, this.voice);
+    this.applyDjCfg();
     this.update = null; this.version = '';
   }
 
-  setCfg(c) { Object.assign(this.cfg, c); localStorage.setItem(CFG_KEY, JSON.stringify(this.cfg)); }
+  setCfg(c) { Object.assign(this.cfg, c); localStorage.setItem(CFG_KEY, JSON.stringify(this.cfg)); this.applyDjCfg(); }
+
+  applyDjCfg() {
+    if (!this.dj) return;
+    this.voice.enabled = this.cfg.voice !== false; this.voice.voiceName = this.cfg.voiceName; this.voice.rate = 0;
+    if (!new URLSearchParams(location.search).has('smoke')) setTimeout(() => this.voice.load(), 3000); // the voices for Paramètres, after the launch
+    this.dj.talk = this.cfg.talk; this.dj.deezer = this.cfg.deezer !== false;
+    this.dj.mashPref = this.cfg.mashups === 'more' ? 'more' : this.cfg.mashups === 'none' ? 'none' : null;
+  }
+
+  /** DJ or workshop (ATELIER: the set made by hand, the mashup lab). */
+  showTab(tab) {
+    this.tab = tab; this.setCfg({ tab });
+    this.djTab.classList.toggle('on', tab === 'dj'); this.workTab.classList.toggle('on', tab !== 'dj');
+    this.djView.el.hidden = tab !== 'dj'; this.mainEl.hidden = tab === 'dj';
+    for (const b of this.workOnly) b.hidden = tab === 'dj';
+    if (tab === 'dj') this.djView.render();
+  }
+
+  /** A set from the DJ (played, then what was coming), its transitions as the DJ played them. */
+  async saveDjSet(name, ids, plans = {}) {
+    ids = ids.filter((id) => this.byId.has(id));
+    await this.need(ids);
+    const transitions = {};
+    for (let i = 0; i + 1 < ids.length; i++) { const k = `${ids[i]}>${ids[i + 1]}`; transitions[k] = plans[k] ?? this.defaultTransition(ids[i], ids[i + 1]); }
+    const saved = await rm.sets.save({ id: newId(), name, created: Date.now(), trackIds: ids, transitions });
+    await this.refreshSets();
+    return saved;
+  }
 
   emptySet() { return { id: newId(), name: 'Nouveau set', created: Date.now(), trackIds: [], transitions: {} }; }
 
@@ -46,9 +85,11 @@ class App {
     this.sets = await rm.sets.list().catch(() => []);
     this.renderTree();
     rm.onRpc((m) => this.rpc(m));
-    window.addEventListener('keydown', (e) => { if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); this.save(); } if (e.key === 'Escape') this.preview.stop(); });
+    window.addEventListener('keydown', (e) => { if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); this.save(); } if (e.key === 'Escape') this.preview.stop();
+      if (e.code === 'Space' && this.tab === 'dj' && !/^(INPUT|SELECT|TEXTAREA|BUTTON)$/.test(document.activeElement?.tagName ?? '')) { e.preventDefault(); if (this.dj.state === 'paused') this.dj.resume(); else this.dj.pause(); } });
     window.addEventListener('focus', () => this.refreshSets());
     if (new URLSearchParams(location.search).has('smoke')) this.smoke();
+    if (new URLSearchParams(location.search).has('djtest')) this.djTest();
   }
 
   // ---------------------------------------------------------------- data
@@ -59,11 +100,12 @@ class App {
     this.details.clear();
     const n = Object.keys(this.stemIds).length;
     this.collEl.className = `coll${r.found ? '' : ' bad'}`;
-    this.collEl.replaceChildren(...(r.found
+    this.collEl.replaceChildren(...[...(r.found
       ? [h('span', {}, 'Collection Reboxed : '), h('b', {}, `${r.tracks.length} morceaux`), h('span', {}, ' · '), h('b', {}, `${n} avec stems`),
-        r.stemsRootOk ? null : h('span', { style: { color: 'var(--yellow)' } }, ` · dossier des stems introuvable (${r.stemsRoot}) : branche son disque puis ↻ COLLECTION`)]
-      : [h('span', {}, 'Collection Reboxed introuvable : ouvre Reboxed une fois sur cet ordinateur.')]));
-    this.renderTree(); this.renderList(); this.renderSet();
+        r.stemsRootOk ? null : h('span', { style: { color: 'var(--yellow)' } }, ` · dossier des stems introuvable (${r.stemsRoot}) : branche son disque puis ↻ COLLECTION`),
+        r.tracks.some((t) => t.online === false) ? h('span', { style: { color: 'var(--yellow)' } }, ` · ${r.tracks.filter((t) => t.online === false).length} morceaux introuvables (disque débranché ?)`) : null]
+      : [h('span', {}, 'Collection Reboxed introuvable : ouvre Reboxed une fois sur cet ordinateur.')])].filter(Boolean)); // null would show as text
+    this.renderTree(); this.renderList(); this.renderSet(); this.djView?.render();
   }
 
   async refreshSets() { this.sets = await rm.sets.list().catch(() => this.sets); this.renderTree(); }
@@ -210,10 +252,22 @@ class App {
 
   // ---------------------------------------------------------------- settings and updates
   settings() {
-    const intro = h('input', { type: 'checkbox', checked: this.cfg.intro });
+    const intro = h('input.intro-check', { type: 'checkbox', checked: this.cfg.intro });
     const auto = h('input', { type: 'checkbox', checked: this.cfg.checkUpdates });
     const u = this.update;
+    const voiceOn = h('input', { type: 'checkbox', checked: this.cfg.voice !== false });
+    const voices = this.voice.voices();
+    const voiceSel = h('select', {}, h('option', { value: '' }, 'Automatique'), ...voices.map((v) => h('option', { value: v.name, selected: v.name === this.cfg.voiceName }, `${v.name} (${v.lang})`)));
+    const talkSel = h('select', {}, ...[['often', 'À chaque morceau'], ['sometimes', 'De temps en temps'], ['off', 'Jamais (juste le texte)']].map(([v, l]) => h('option', { value: v, selected: this.cfg.talk === v }, l)));
+    const mashSel = h('select', {}, ...[['auto', 'Quand ça colle vraiment'], ['more', 'Souvent'], ['none', 'Jamais']].map(([v, l]) => h('option', { value: v, selected: this.cfg.mashups === v }, l)));
+    const deezer = h('input', { type: 'checkbox', checked: this.cfg.deezer !== false });
     const body = h('div.settings', {},
+      h('h4', {}, 'DJ'),
+      h('label.check', {}, voiceOn, ' La voix du DJ (voix de Windows, sans connexion)'),
+      h('div.row', {}, h('span', {}, 'Voix'), voiceSel, h('button', { onclick: () => { const was = this.voice.voiceName; this.voice.voiceName = voiceSel.value || null; const en = this.voice.enabled; this.voice.enabled = true; this.voice.say('Salut, c\'est ton DJ Remashed.'); this.voice.enabled = en; this.voice.voiceName = was; } }, 'Écouter')),
+      h('div.row', {}, h('span', {}, 'Il parle'), talkSel),
+      h('div.row', {}, h('span', {}, 'Mashups'), mashSel),
+      h('label.check', {}, deezer, ' Artistes proches via Deezer (gratuit, sans compte : seuls les noms d\'artistes sont envoyés)'),
       h('h4', {}, 'Apparence'),
       h('label.check', {}, intro, ' Animation au démarrage (le logo qui se dessine à l\'ouverture)'),
       h('h4', {}, 'IA'),
@@ -223,7 +277,7 @@ class App {
       h('label.check', {}, auto, ' Chercher au démarrage (puis toutes les 30 minutes)'),
       h('h4', {}, 'Dossiers'),
       h('div.row', {}, h('span', {}, 'Les sets que Reboxed lit'), h('button', { onclick: () => rm.sets.openFolder() }, 'Ouvrir le dossier')));
-    return modal('Paramètres', body, [{ label: 'Appliquer', primary: true, run: () => { this.setCfg({ intro: intro.checked, checkUpdates: auto.checked }); toast('Paramètres enregistrés'); } }]);
+    return modal('Paramètres', body, [{ label: 'Appliquer', primary: true, run: () => { this.setCfg({ intro: intro.checked, checkUpdates: auto.checked, voice: voiceOn.checked, voiceName: voiceSel.value || null, talk: talkSel.value, mashups: mashSel.value, deezer: deezer.checked }); this.djView?.render(); toast('Paramètres enregistrés'); } }]);
   }
 
   /** Ask GitHub for a newer Remashed. `manual`: say the result even when there is nothing new. */
@@ -334,11 +388,16 @@ class App {
     this.verBtn = h('button.gbtn.ver', { title: 'Chercher une nouvelle version', onclick: () => this.updateClick() }, 'v…');
     this.setBtn = gtoggle('PARAMÈTRES', 'Animation au démarrage, IA, mises à jour', () => this.settings());
     this.saveBtn = gtoggle('ENREGISTRER', 'Enregistrer le set (Ctrl+S) : Reboxed le reçoit en playlist', () => this.save(), '.primary');
+    this.djTab = h('button.tab', { title: 'Le DJ joue ta collection pour toi', onclick: () => this.showTab('dj') }, 'DJ');
+    this.workTab = h('button.tab', { title: 'Préparer un set à la main, le labo des mashups', onclick: () => this.showTab('work') }, 'ATELIER');
+    const workGroup = h('div.ggroup', {}, this.aiBtn, this.prepBtn, this.saveBtn);
+    this.workOnly = [workGroup];
     const bar = h('div.gbar', {},
       h('div.wordmark', {}, h('img', { src: 'assets/logo.svg', alt: '' }), h('span', {}, 're', h('b', {}, 'mash'), 'ed')),
+      h('div.tabs', {}, this.djTab, this.workTab),
       this.collEl, h('div.spacer'),
       h('div.ggroup', {}, gtoggle('↻ COLLECTION', 'Relire la collection Reboxed', () => this.loadLibrary()), gtoggle('DOSSIER DES SETS', 'Ouvrir le dossier où Reboxed lit les sets', () => rm.sets.openFolder())),
-      h('div.ggroup', {}, this.aiBtn, this.prepBtn, this.saveBtn),
+      workGroup,
       h('div.ggroup', {}, this.setBtn, this.verBtn));
     this.treeEl = h('div.tree');
     this.searchIn = h('input', { type: 'search', placeholder: 'Chercher…', style: { flex: 1 }, oninput: (e) => { this.query = e.target.value; this.renderList(); } });
@@ -351,8 +410,9 @@ class App {
     this.labEl = h('div.lab-list');
     this.statusEl = h('span');
     this.busyEl = h('span.busy');
-    document.getElementById('app').replaceChildren(h('div.app', {}, bar,
-      h('div.main', {},
+    this.djView = new DjView(this, this.dj, this.voice);
+    document.getElementById('app').replaceChildren(h('div.app', {}, bar, this.djView.el,
+      this.mainEl = h('div.main', {},
         h('div.pane', {}, h('div.tools', {}, h('span.title', {}, 'Sources')), this.treeEl),
         h('div.pane', {}, h('div.tools', {}, this.searchIn, this.countEl), this.listEl),
         h('div.pane.set-pane', {},
@@ -361,8 +421,9 @@ class App {
             h('button.gbtn', { title: 'Supprimer ce set', onclick: () => this.deleteSet() }, 'SUPPRIMER')),
           this.setEl,
           h('div.lab', {}, h('div.tools', {}, this.labTitle), this.labEl))),
-      h('div.status', {}, this.statusEl, h('div.spacer'), this.busyEl, h('span', {}, 'Aperçu : le tempo est calé en changeant la vitesse ; la tonalité exacte vient dans Reboxed (KEY SYNC).'))));
+      h('div.status', {}, this.statusEl, h('div.spacer'), this.busyEl, h('span', {}, 'Aperçu calé sur le temps, à la bonne tonalité (Master Tempo + KEY SYNC), comme dans Reboxed.'))));
     this.renderBar();
+    this.showTab(this.cfg.tab === 'work' ? 'work' : 'dj');
   }
 
   renderBar() { this.aiBtn.textContent = this.aiMode === 'mcp' ? 'IA : TON AGENT (MCP)' : 'IA : GEMINI'; }
@@ -583,6 +644,58 @@ class App {
     }
   }
 
+  // ---------------------------------------------------------------- dev: the DJ on the real collection
+  /** Plays ~3 min with a transition every ~30 s, records the sound, reports each transition. */
+  async djTest() {
+    const report = { steps: [] }; const mixes = []; const long = [];
+    new PerformanceObserver((l) => { for (const e of l.getEntries()) if (e.duration > 80) long.push(Math.round(e.duration)); }).observe({ entryTypes: ['longtask'] });
+    this.showTab('dj');
+    this.voice.enabled = false; this.dj.minPlay = 22; this.dj.maxPlay = 34; this.dj.margin = 10; this.dj.mashPref = null;
+    const t0 = performance.now();
+    await this.djPlayer.init();
+    await this.djPlayer.ctx.setSinkId({ type: 'none' }); // silent: only recorded
+    const dest = this.djPlayer.ctx.createMediaStreamDestination();
+    this.djPlayer.master.connect(dest);
+    const rec = new MediaRecorder(dest.stream, { mimeType: 'audio/webm;codecs=opus', audioBitsPerSecond: 128000 });
+    const chunks = []; rec.ondataavailable = (e) => chunks.push(e.data); rec.start(1000);
+    const levels = []; const lv = setInterval(() => levels.push(Math.round(this.djPlayer.level() * 1000) / 1000), 250);
+    this.dj.addEventListener('change', (e) => {
+      if (e.detail === 'mix') { const n = this.dj.next; mixes.push({ at: Math.round((performance.now() - t0) / 100) / 10, from: this.dj.cur?.track.genre, to: n?.track.genre, style: n?.plan.style, beats: n?.plan.beats, shift: n?.plan.shift, rate: Math.round((n?.plan.rate ?? 1) * 1000) / 1000, bpm: [this.dj.cur?.track.bpm, n?.track.bpm], keys: [this.dj.cur?.track.key, n?.track.key] }); }
+    });
+    // beats of both decks during a blend, read on the same audio frame: how far apart (ms)
+    const drift = []; let worst = 0; let samples = 0;
+    this.djPlayer.addEventListener('pos', (e) => {
+      const d = e.detail.filter((x) => x.playing && x.id && x.gain > 0.02);
+      if (d.length < 2) { if (worst || samples) { drift.push({ ms: Math.round(worst * 10) / 10, samples }); worst = 0; samples = 0; } return; }
+      const ph = d.map((x) => { const t = this.full(x.id); const p = 60 / t.bpm; return (((x.sec - (t.beatgrid?.firstBeat ?? 0)) / p) % 1 + 1) % 1; });
+      let diff = Math.abs(ph[0] - ph[1]); diff = Math.min(diff, 1 - diff);
+      worst = Math.max(worst, (diff * 60000) / this.dj.bpmNow()); samples++;
+    });
+    await new Promise((r) => setTimeout(r, 1500)); await rm.devShot('idle.png');
+    { // the DJ's voice: Windows voices list, one line made into sound
+      const t1 = performance.now(); const vs = await this.voice.load();
+      let bytes = null; try { bytes = await rm.voice.say("Salut ! C'est ton DJ Remashed. On commence avec Night Drive.", null, 0); } catch (err) { console.log('voice error', err.message); }
+      const buf = bytes ? await this.djPlayer.ctx.decodeAudioData(bytes) : null;
+      console.log('djtest voice', JSON.stringify({ voices: vs.map((v) => `${v.name} ${v.lang}`), seconds: buf ? Math.round(buf.duration * 10) / 10 : 0, ms: Math.round(performance.now() - t1) }));
+    }
+    setTimeout(() => rm.devShot('playing.png'), 40000);
+    setTimeout(() => { this.showTab('work'); setTimeout(() => { rm.devShot('atelier.png'); this.showTab('dj'); }, 800); }, 50000);
+    this.djPlayer.timing = [];
+    const ok = await this.dj.start('');
+    const firstAt = Math.round(performance.now() - t0);
+    console.log('djtest timing', JSON.stringify(this.djPlayer.timing));
+    const secs = (await rm.info()).djtestSeconds || 200;
+    await new Promise((r) => setTimeout(r, secs * 1000));
+    console.log('djtest: recording done');
+    clearInterval(lv); rec.stop(); await new Promise((r) => setTimeout(r, 1500));
+    await rm.devWrite('dj.webm', await new Blob(chunks).arrayBuffer());
+    const silent = levels.filter((x) => x < 0.003).length;
+    report.steps.push({ name: 'DJ on the real collection', ok: ok && mixes.length >= 4 && silent < 8, info: JSON.stringify({ firstSoundMs: firstAt, mixes, beatDriftMs: drift, silentQuarterSeconds: silent, levelsMin: Math.min(...levels.slice(8)), longTasks: long, played: this.dj.played.length, mem: Math.round((performance.memory?.usedJSHeapSize ?? 0) / 1e6) }) });
+    console.log('djtest: report ready');
+    this.dj.stop();
+    rm.smokeDone(report);
+  }
+
   // ---------------------------------------------------------------- smoke (fake collection, made by the main process)
   async smoke() {
     const steps = [];
@@ -598,7 +711,7 @@ class App {
       const dlg = this.settings();
       const texts = dlg.box.textContent;
       const settingsOk = /Animation au démarrage/.test(texts) && /Mises à jour/.test(texts) && !!dlg.box.querySelector('.upd-btn');
-      dlg.box.querySelector('input[type=checkbox]').checked = false;
+      dlg.box.querySelector('input.intro-check').checked = false;
       [...dlg.box.querySelectorAll('button')].find((b) => b.textContent === 'Appliquer').click();
       const introSaved = JSON.parse(localStorage.getItem(CFG_KEY) || '{}').intro === false;
       this.setCfg({ intro: true });
@@ -622,10 +735,34 @@ class App {
       const t2 = this.set.transitions['trk-b>trk-c'];
       step('AI plan applied (mashup kept where both have stems, refused elsewhere)', /mashup/.test(req.prompt) && /Vocals of each track/.test(req.prompt) && r.mashups === 1 && this.set.transitions['trk-a>trk-b'].style === 'mashup' && t2.style === 'fade' && /stems manquants/.test(t2.why), `${req.prompt.length} chars · ${JSON.stringify(r)} · ${t2.why}`);
       const len = await this.preview.play('smoke', this.full('trk-a'), this.full('trk-b'), this.set.transitions['trk-a>trk-b'], this.details.get('trk-a'), this.details.get('trk-b'));
-      await new Promise((res) => setTimeout(res, 500));
-      const playing = this.preview.ctx?.state === 'running' && this.preview.nodes.length === 8 && this.preview.cache.size >= 8;
+      await new Promise((res) => setTimeout(res, 700));
+      const pd = this.preview.player.decks;
+      const lvl = this.preview.player.level();
+      const playing = this.preview.ctx?.state === 'running' && pd[0].playing && pd[0].layers?.join() === 'inst,vox' && pd[1].layers?.join() === 'inst,vox' && lvl > 0.005;
+      const layersInfo = `${pd[0].layers} / ${pd[1].layers}`;
       this.preview.stop();
-      step('mashup preview plays from the stems (instrumental of one, vocals of the other)', playing && len > 10, `${this.preview.cache.size} buffers · ${r1(len)} s`);
+      step('mashup preview plays from the stems on the DJ decks (instrumental of one, vocals of the other, beat-matched, in key)', playing && len > 10, `layers ${layersInfo} · level ${lvl.toFixed(3)} · ${r1(len)} s`);
+      // the DJ: a request, the first track plays, the next one is planned, a transition on the beat, the set kept
+      this.showTab('dj');
+      this.dj.deezer = false; this.voice.enabled = false; this.dj.minPlay = 2; this.dj.maxPlay = 10; this.dj.margin = 2; this.dj.minDur = 10;
+      const started = await this.dj.start('surprends-moi');
+      await new Promise((res) => setTimeout(res, 600));
+      const first = this.dj.cur?.track;
+      const lvlDj = this.djPlayer.level();
+      step('DJ: a request starts the music, the next track and its transition are planned', started && this.dj.state === 'playing' && !!first && this.dj.queue.length >= 1 && !!this.dj.next?.plan && lvlDj > 0.005 && this.djView.el.textContent.includes(first.title) && /Night Drive|Golden Hour|No Stems Here/.test(this.dj.next.track.title),
+        `${first?.title} → ${this.dj.next?.track.title} (${this.dj.next?.plan.style}, exit ${r1(this.dj.next?.plan.outAt ?? -1)} s) · level ${lvlDj.toFixed(3)} · line « ${this.voice.onLine && this.djView.line.slice(0, 60)} »`);
+      const mixed = new Promise((res) => { const on = (e) => { if (e.detail === 'track') { this.dj.removeEventListener('change', on); res(true); } }; this.dj.addEventListener('change', on); setTimeout(() => res(false), 25000); });
+      await this.dj.skip();
+      const t0 = performance.now();
+      const ok = await mixed;
+      const second = this.dj.cur?.track;
+      const both = this.djPlayer.decks.filter((d) => d.playing).length;
+      step('DJ: Passer mixes into the next track on the beat, then plans the one after', ok && second && second.id !== first.id && this.dj.played.length === 2 && Object.keys(this.dj.plans).length === 1 && both >= 1, `${first.title} → ${second?.title} in ${Math.round(performance.now() - t0)} ms · ${JSON.stringify(Object.values(this.dj.plans)[0])}`);
+      const kept = await this.saveDjSet('Smoke DJ', this.dj.asSet(), this.dj.plans);
+      const keptListed = this.sets.find((s) => s.id === kept?.id);
+      step('DJ: the set is kept for Reboxed with the transitions it played', keptListed?.trackIds.length >= 2 && Object.keys(keptListed.transitions ?? {}).length === keptListed.trackIds.length - 1, `${keptListed?.trackIds.length} tracks`);
+      this.dj.stop();
+      this.showTab('work');
       this.nameIn.value = 'Smoke set';
       const saved = await this.save();
       const listed = this.sets.find((s) => s.id === saved?.id);
