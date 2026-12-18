@@ -3,7 +3,7 @@
 // Reboxed made: <stems root>/<track>/{drums,bass,other,vocals}.mp3 + reboxed-stems.json).
 // Remashed never writes there, except its own sets in <database>/remashed/.
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { basename, dirname, extname, join } from 'node:path';
+import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { rebasePaths } from '../shared/portable-paths.js';
 
 export const STEMS = ['drums', 'bass', 'other', 'vocals'];
@@ -36,6 +36,8 @@ export class ReboxedData {
     try { data = JSON.parse(await readFile(join(this.databaseDir, 'library.json'), 'utf8')); } catch { this.lib = null; this.byId.clear(); return { found: false, tracks: [], playlists: [], databaseDir: this.databaseDir }; }
     data = rebasePaths(data, data.dbDir ?? null, this.databaseDir);
     const tracks = (data.tracks ?? []).map((t) => Object.fromEntries(TRACK_FIELDS.filter((k) => t[k] !== undefined).map((k) => [k, t[k]])));
+    // which files are there now (a removable drive may be unplugged)
+    await Promise.all(tracks.map(async (t) => { t.online = !!t.path && await stat(t.path).then((x) => x.isFile(), () => false); }));
     this.lib = { tracks, playlists: tidyNodes(data.playlists ?? []) };
     this.byId = new Map(tracks.map((t) => [t.id, t]));
     this.metaCache.clear();
@@ -113,6 +115,16 @@ export class ReboxedData {
     }
     this.metaCache.set(id, found);
     return found;
+  }
+
+  /** A track's cover, only from Reboxed's own artwork folders (null when there is none). */
+  async artwork(id) {
+    const p = this.track(id)?.artwork;
+    if (!p || !/\.(jpe?g|png|webp)$/i.test(p)) return null;
+    const dirs = [join(this.databaseDir, 'artwork'), join(this.appDir, 'artwork')].map((d) => d.toLowerCase() + sep);
+    const full = resolve(p);
+    if (!dirs.some((d) => full.toLowerCase().startsWith(d))) return null;
+    return readFile(full);
   }
 
   /** Bytes of an audio file the page may play: the track itself or one of its stems. */

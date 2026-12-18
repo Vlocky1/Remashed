@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('rm', {
     load: () => ipcRenderer.invoke('lib:load'),
     details: (ids) => ipcRenderer.invoke('lib:details', ids),
     audio: (id, stem) => ipcRenderer.invoke('audio:read', id, stem),
+    artwork: (id) => ipcRenderer.invoke('lib:artwork', id),
   },
   sets: {
     list: () => ipcRenderer.invoke('sets:list'),
@@ -23,6 +24,8 @@ contextBridge.exposeInMainWorld('rm', {
     ask: (p) => ipcRenderer.invoke('ai:ask', p),
   },
   mcp: { info: () => ipcRenderer.invoke('mcp:info') },
+  dj: { related: (artist) => ipcRenderer.invoke('dj:related', artist) },
+  voice: { list: () => ipcRenderer.invoke('voice:list'), say: (text, name, rate) => ipcRenderer.invoke('voice:say', text, name, rate) },
   update: {
     check: () => ipcRenderer.invoke('update:check'),
     download: (asset) => ipcRenderer.invoke('update:download', asset),
@@ -33,4 +36,6 @@ contextBridge.exposeInMainWorld('rm', {
   rpcReply: (r) => ipcRenderer.send('rpc:reply', r),
   openExternal: (u) => ipcRenderer.invoke('open:external', u),
   smokeDone: (r) => ipcRenderer.send('smoke:done', r),
+  devWrite: (name, bytes) => ipcRenderer.invoke('dev:write', name, bytes),
+  devShot: (name) => ipcRenderer.invoke('dev:shot', name),
 });
