@@ -1,14 +1,13 @@
 # Remashed
 
-Mashups and transitions prepared with AI, from the stems Reboxed made on your computer, played live in Reboxed.
+A DJ that plays your Reboxed collection for you, and a workshop for mashups and transitions, from the stems Reboxed made on your computer.
 
-- Reads your Reboxed collection (read only): playlists, BPM, keys, phrases, and where the vocals are in each track's stems.
-- Mashup lab: for a track, the vocals of other tracks that fit over its instrumental (key shift, tempo change, how much they sing), with a preview.
-- Set editor: order, and for each transition its style (fade, bass swap, filter, cut, mashup), length, exit and entry on bars, and a warning when two vocals would be heard at once.
-- AI: Gemini with your own key, or your own agent through MCP (`claude mcp add remashed …`, the command is in the AI dialog).
-- Saved sets go to `<Reboxed database>/remashed/`; Reboxed (extension REMASHED, 1.53.0 and later) brings each one in as a playlist whose transitions the Automix plays live.
+- **DJ**: say what you want ("du rawstyle qui monte", "tranquille", "plein de mashups") or tap a vibe. It picks the tracks (key, tempo, sound, genre, energy, artists that go together), mixes them on the beat (bass swap, filter, cut, and a mashup when a voice fits: the vocals of one track over the instrumental of the other, shifted into its key), and talks between tracks with a Windows voice. Passer, change of vibe, and the set kept for Reboxed.
+- Artists that go together come from Deezer's public API (free, no account, artist names only; can be turned off).
+- **Atelier**: the set made by hand, the mashup lab, transitions you can hear beat-matched and in key, AI with Gemini (your key) or your own agent through MCP.
+- Reads your Reboxed collection (read only). Saved sets go to `<Reboxed database>/remashed/`; Reboxed (extension REMASHED) brings each one in as a playlist whose transitions the Automix plays live.
 
-Experimental first draft. Windows only.
+Windows only.
 
 ```
 npm install
