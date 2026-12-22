@@ -54,5 +54,8 @@ export function vibeLine({ vibe, rnd = Math.random }) {
 /** When the collection has nothing for the request. */
 export const emptyLine = 'Je ne trouve rien qui colle dans ta collection. Analyse tes morceaux dans Reboxed et réessaie.';
 
+/** When none of the files can be read. */
+export const unreadableLine = 'Je n\'arrive pas à lire tes morceaux. Vérifie que le disque est branché, puis relis la collection.';
+
 /** When the tracks are on a drive that is not plugged in. */
 export const offlineLine = (drive) => `Tes morceaux sont sur le disque ${drive}, et il n'est pas branché. Branche-le, puis relis la collection.`;

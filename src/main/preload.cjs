@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('rm', {
   lib: {
     load: () => ipcRenderer.invoke('lib:load'),
     details: (ids) => ipcRenderer.invoke('lib:details', ids),
+    wave: (ids) => ipcRenderer.invoke('lib:wave', ids),
     audio: (id, stem) => ipcRenderer.invoke('audio:read', id, stem),
     artwork: (id) => ipcRenderer.invoke('lib:artwork', id),
   },
