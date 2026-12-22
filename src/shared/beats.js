@@ -62,59 +62,33 @@ const near = (x, c) => Math.exp(-(((x - c) / 0.009) ** 2));
 const usual = (x, c) => (Math.abs(x) > 0.075 ? 0.45 : 0.55) + 0.45 * Math.max(near(x, c), 0.7 * near(x, c === OWN ? IMPORTED : OWN));
 
 /**
- * Where the kicks are on the grid of a track, all along it. places: [[beat times (s)], …], one list per
- * loud block; expect: OWN or IMPORTED. Kicks have several attacks (a click, a body, a rumble before), and
- * some are one long distorted note that fills the beat: the attack that comes back from block to block
- * and falls where such grids usually put the beat wins. It may drift (a tempo a little off) or jump (a
- * track edited by hand) when the sound clearly says so; a block that says nothing leaves it where it was.
- * Returns {at: [[s, offset (s)], …], offset (s, the usual one), sure (0..1: how well the blocks agree), expect}.
+ * The straight line through the attacks that come back from block to block: {off (s, at beat 0), drift (s
+ * per beat), like (0..1: how much of the track it explains), n (blocks heard), left: [[beat, distance (s),
+ * weight]]}. A grid written with two decimals is some milliseconds off at the end of a track; one that was
+ * put by ear is off by the same time all along: both are lines, and the attacks of the breaks, that fall
+ * anywhere, do not agree on one. places: [{k (beat number of its middle), times: [s]}].
  */
-export function kickMap(pcm, places, rate = 44100, expect = OWN) {
-  const l = []; const seen = [];
-  for (const times of places) {
-    const s = attackShape(pcm, times, rate); if (!s) continue; const all = peaks(smooth(s.curve, 2), s.m, s.hop).slice(0, 8); if (!all.length) continue;
-    l.push({ t: times[times.length >> 1], all: all.map((p) => ({ x: p.x, v: p.v * usual(p.x, expect), way: 0, from: null })) });
-    for (const p of all) if (!seen.some((x) => Math.abs(x - p.x) < 0.0005)) seen.push(p.x);
+export function kickLine(pcm, places, rate = 44100, expect = OWN) {
+  const l = []; let sum = 0;
+  for (const { k, times } of places) {
+    const s = attackShape(pcm, times, rate, 0.09); if (!s) continue; const all = peaks(smooth(s.curve, 2), s.m, s.hop).slice(0, 8).filter((p) => p.v > 0.12); if (!all.length) continue;
+    const w = Math.min(1, s.n / 16); l.push({ k, w, all }); sum += w;
   }
-  if (!l.length) return { at: [], offset: expect, sure: 0, expect };
-  for (const p of l) { const own = p.all.slice(); for (const x of seen) if (!own.some((q) => Math.abs(q.x - x) < 0.0005)) p.all.push({ x, v: 0, way: 0, from: null }); } // to stay in place
-  const move = (dx) => 0.8 * Math.min(1, (dx / 0.005) ** 2);
-  l.forEach((p, i) => { for (const q of p.all) { q.way = q.v; if (!i) continue; let best = -9; for (const o of l[i - 1].all) { const w = o.way - move(q.x - o.x); if (w > best) { best = w; q.from = o; } } q.way += best; } });
-  let q = l.at(-1).all.reduce((x, y) => (y.way > x.way ? y : x)); const at = []; let sum = 0;
-  for (let i = l.length - 1; i >= 0; i--) { at.unshift([l[i].t, q.x]); sum += Math.min(1, q.v / 0.45); q = q.from; }
-  const off = at.map((x) => x[1]).sort((x, y) => x - y);
-  return { at, offset: off[off.length >> 1], sure: sum / Math.max(2, l.length), expect };
-}
-
-/** The offset of the kicks at a time (s): between two blocks measured, a line, or the closest one when they jump. Unclear: the usual one. */
-export function kickAt(map, t) {
-  if (!map) return 0;
-  if (map.sure < 0.5 || !map.at.length) return map.expect ?? 0;
-  const l = map.at; if (t <= l[0][0]) return l[0][1]; if (t >= l.at(-1)[0]) return l.at(-1)[1];
-  const i = l.findIndex((x) => x[0] > t); const [a, u] = l[i - 1]; const [b, v] = l[i]; const k = (t - a) / (b - a);
-  return Math.abs(v - u) > 0.012 ? (k < 0.5 ? u : v) : u + (v - u) * k;
-}
-
-/**
- * The tempo that lays the attacks of a passage [from, to] (s) on top of each other best, within 2 % of
- * `bpm`: {bpm, gain (how much better than bpm itself, 1 = the grid is right), phase (s of a beat after from)}.
- */
-export function realTempo(pcm, from, to, bpm, rate = 44100, span = 0.02) {
-  const hop = 2 * MS; const n = Math.floor(((to - from) * rate) / hop); if (n < 400) return null;
-  const [lo, hi] = envelopes(pcm, Math.floor(from * rate), n, rate, hop); const on = new Float32Array(n);
-  for (const [e, w] of [[lo, 0.4], [hi, 0.6]]) {
-    const top = Float32Array.from(e).sort()[Math.floor(n * 0.98)] || 1; const l = Float32Array.from(e, (v) => Math.log2(Math.min(top, v) + 0.05 * top));
-    for (let i = 7; i < n - 2; i++) { let b = -99; for (let q = 1; q <= 6; q++) b = Math.max(b, l[i - q]); on[i] += w * Math.max(0, (l[i + 1] + l[i + 2]) / 2 - b); }
+  if (!l.length) return null;
+  const NEAR = 0.0035; const score = (off, drift) => { let v = 0; for (const p of l) { const x0 = off + drift * p.k; let b = 0; for (const q of p.all) { const d = Math.abs(q.x - x0); if (d < NEAR) b = Math.max(b, q.v * (1 - d / NEAR)); } v += b * p.w; } return v; };
+  const far = Math.max(...l.map((p) => Math.abs(p.k)), 1); const steep = Math.min(0.0002, 0.05 / far); const dStep = 0.0012 / far; let best = { v: -1, off: expect, drift: 0 };
+  const mid = (l[0].k + l.at(-1).k) / 2; // the usual place counts where the track is, not at its beat 0
+  for (let drift = 0; drift <= steep; drift += dStep) for (const d of drift ? [drift, -drift] : [0]) for (let at = -0.06; at <= 0.06; at += 0.0008) {
+    const v = score(at - d * mid, d) * usual(at, expect) * (1 - 0.1 * Math.abs(d) / steep); if (v > best.v) best = { v, off: at - d * mid, drift: d };
   }
-  const list = []; for (let i = 0; i < n; i++) if (on[i] > 0.05) list.push(i);
-  const fold = (x) => {
-    const p = ((60 / x) * rate) / hop; const bins = Math.round(p); const f = new Float32Array(bins); for (const i of list) f[Math.floor(((i / p) % 1) * bins) % bins] += on[i];
-    let best = 0; let v = 0; for (let k = 0; k < bins; k++) { const s = f[k] + f[(k + 1) % bins] + f[(k + bins - 1) % bins]; if (s > v) { v = s; best = k; } }
-    return { v, bpm: x, phase: (best / bins) * (60 / x) };
-  };
-  const at = fold(bpm); let top = at; const step = 0.0002; const steps = Math.round(span / step);
-  for (let k = -steps; k <= steps; k++) { const r = fold(bpm * (1 + k * step)); if (r.v > top.v * 1.02) top = r; }
-  return { bpm: top.bpm, gain: top.v / (at.v || 1), phase: top.phase };
+  // sharpen: least squares on the attacks that are on it
+  for (let turn = 0; turn < 3; turn++) {
+    let w = 0; let x = 0; let y = 0; let xx = 0; let xy = 0;
+    for (const p of l) { const x0 = best.off + best.drift * p.k; let q = null; for (const c of p.all) if (Math.abs(c.x - x0) < NEAR && (!q || c.v * (1 - Math.abs(c.x - x0) / NEAR) > q.g)) q = { ...c, g: c.v * (1 - Math.abs(c.x - x0) / NEAR) }; if (!q) continue; const g = q.v * p.w; w += g; x += g * p.k; y += g * q.x; xx += g * p.k * p.k; xy += g * p.k * q.x; }
+    const den = w * xx - x * x; if (!(w > 0)) break; if (den > 1e-6 * w * w) { const drift = (w * xy - x * y) / den; if (Math.abs(drift) <= steep * 1.5) best.drift = drift; } best.off = (y - best.drift * x) / w;
+  }
+  const left = l.map((p) => { const x0 = best.off + best.drift * p.k; const q = p.all.reduce((a, b) => (Math.abs(b.x - x0) - 0.01 * b.v < Math.abs(a.x - x0) - 0.01 * a.v ? b : a)); return [p.k, q.x - x0, q.v * p.w]; });
+  return { off: best.off, drift: best.drift, like: score(best.off, best.drift) / sum, n: l.length, left };
 }
 
 /** Loudness to the ear (ITU-R BS.1770) of parts [[from, to] s, …], in LUFS; null when there is nothing to hear. */

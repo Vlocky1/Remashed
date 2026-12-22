@@ -1,13 +1,13 @@
 # Remashed
 
-A DJ that plays your Reboxed collection for you, and a workshop for mashups and transitions, from the stems Reboxed made on your computer.
+A mashup editor for your Reboxed collection: the voice of one track on the music of another, from the stems Reboxed made on your computer.
 
-- **DJ**: say what you want ("du rawstyle qui monte", "tranquille", "plein de mashups") or tap a vibe. It picks the tracks (key, tempo, sound, genre, energy, artists that go together), mixes them, and talks between tracks with a Windows voice. Passer, change of vibe, and the set kept for Reboxed.
-- **Transitions**: on the blocks of 32 beats, found from the drops, build-ups and breaks of each track. The next track's drop lands where a block of the current one ends, or the two play kick over kick and swap their basses there, or the voice of one goes over the music of the other (mashup). Each track is listened to first: kicks lined up on the sound itself, the same loudness for all.
-- **Skip by hand**: click the waveform, « +32 TEMPS » (→) or « À LA TRANSITION » (Shift + →). Whole beats, and the transition stays where it was planned.
-- Artists that go together come from Deezer's public API (free, no account, artist names only; can be turned off).
-- **Atelier**: the set made by hand, the mashup lab, transitions you can hear beat-matched and in key, AI with Gemini (your key) or your own agent through MCP.
-- Reads your Reboxed collection (read only). Saved sets go to `<Reboxed database>/remashed/`; Reboxed (extension REMASHED) brings each one in as a playlist whose transitions the Automix plays live.
+- **Propose**: one click builds a whole mashup (voice on the breaks and grooves, out before each drop, blocks of 32 beats, a few actions). « Another idea » arranges it another way. No account, no AI key needed.
+- **Editor**: clips with their real waveform, dragged, trimmed, split and copied on the beat; actions placed where you want them (mute, volume, fade, bass out, filter, echo, reverb, roll, vinyl stop, reverse, silence); undo, redo, recovery after a crash.
+- **In your own words** (optional): Gemini with your key, or your own AI agent through MCP, with the same operations as the editor.
+- **Export MP3**: 320, 256 or 192 kbps, decoded again and measured before it is given. It goes to `<Reboxed database>/remashed/mashups/`, where Reboxed finds it with its beat grid, key and cue points.
+- **Projects** are `.rmshd` files, in `<Reboxed database>/remashed/projects/` or where you save them.
+- Reads your Reboxed collection, never changes it. Looks like Reboxed: same themes, same choices.
 
 Windows only.
 

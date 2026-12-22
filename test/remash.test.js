@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { keyShift, tempoChange, vocalsIn, vocalEntries, mashupFit, suggestMashups, vocalClash, promptExtra } from '../src/shared/remash.js';
+import { keyShift, tempoChange, vocalSections, mashupFit, suggestMashups } from '../src/shared/remash.js';
 
 test('key shift: smallest move onto the same key, its relative or a neighbour', () => {
   assert.equal(keyShift('8A', '8A').shift, 0);
@@ -17,17 +17,8 @@ test('tempo change counts half and double time', () => {
   assert.equal(tempoChange(0, 120), null);
 });
 
-test('vocals: seconds, entries on bars, clash during a blend', () => {
-  const v = [[10, 40], [60, 62], [80, 120]];
-  assert.equal(vocalsIn(v, 0, 30), 20);
-  const t = { beatgrid: { bpm: 120, firstBeat: 0, beat: 1 } };
-  const e = vocalEntries(t, v);
-  assert.deepEqual(e.map((p) => [p.id, p.at]), [['v1', 10], ['v2', 80]]); // 2 s of words is not a verse
-  const a = { bpm: 120 }; const b = { bpm: 120 };
-  // both singing for the whole 16 beats (8 s)
-  assert.equal(vocalClash({ outAt: 82, inAt: 12, beats: 16, style: 'fade' }, a, b, v, v), 8);
-  assert.equal(vocalClash({ outAt: 82, inAt: 12, beats: 16, style: 'mashup' }, a, b, v, v), 0);
-  assert.equal(vocalClash({ outAt: 0, inAt: 41, beats: 16, style: 'fade' }, a, b, v, v), 0);
+test('a breath does not cut a verse in two', () => {
+  assert.deepEqual(vocalSections([[10, 14], [15, 30], [60, 62]]), [[10, 30], [60, 62]]);
 });
 
 test('mashup fit ranks vocals that fit the instrumental', () => {
@@ -42,8 +33,6 @@ test('mashup fit ranks vocals that fit the instrumental', () => {
   assert.equal(mashupFit(inst, good, [[0, 200]], v).score, f.score); // the instrumental's own vocals are muted: they do not count
   const list = suggestMashups(inst, [[0, 10]], [{ track: good, vocals: v }, { track: far, vocals: v }, { track: { id: 'd', bpm: 124, key: '8A' }, vocals: null }]);
   assert.deepEqual(list.map((x) => x.track.id), ['b']);
-  const lines = promptExtra([inst, good], [[[0, 10]], v]);
-  assert.ok(lines.join('\n').includes('1 over 0'));
 });
 
 test('no other version of the same title, 2 tracks per artist at most, genre counts', () => {

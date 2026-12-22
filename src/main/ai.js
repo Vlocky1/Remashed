@@ -1,6 +1,6 @@
-// Google Gemini with the user's own API key: plans the transitions and mashups of a set. The key is kept
-// encrypted in the main process (userData/ai.json) and never sent back to the page. Only what a DJ reads
-// on screen is sent (titles, BPM, keys, structure, where the vocals are): never the audio.
+// Google Gemini with the user's own API key: turns what the user asks for into operations on the mashup.
+// The key is kept encrypted in the main process (userData/ai.json) and never sent back to the page. Only
+// what is read on screen is sent (titles, BPM, keys, structure, where someone sings): never the sound.
 import { readFile, writeFile } from 'node:fs/promises';
 
 export const DEFAULT_MODEL = 'gemini-flash-latest';
@@ -44,12 +44,12 @@ export class AiClient {
     const c = await this.load();
     if (key !== undefined) {
       const k = String(key).trim();
-      if (k && !/^[A-Za-z0-9_-]{20,100}$/.test(k)) throw new Error('Cela ne ressemble pas à une clé API Gemini');
+      if (k && !/^[A-Za-z0-9_-]{20,100}$/.test(k)) throw new Error('This does not look like a Gemini API key');
       c.geminiKey = k || undefined;
     }
     if (model !== undefined) {
       const m = String(model).trim();
-      if (m && !/^[a-z0-9.-]{3,60}$/.test(m)) throw new Error('Nom de modèle invalide');
+      if (m && !/^[a-z0-9.-]{3,60}$/.test(m)) throw new Error('This is not a model name');
       c.model = m || undefined;
     }
     await this.save();
@@ -62,7 +62,7 @@ export class AiClient {
    */
   async ask(prompt, { wait = (ms) => new Promise((r) => setTimeout(r, ms)), timeoutMs = 30000 } = {}) {
     const c = await this.load();
-    if (!c.geminiKey) throw new Error('Pas de clé API Gemini (Réglages IA)');
+    if (!c.geminiKey) throw new Error('No Gemini API key');
     if (typeof prompt !== 'string' || prompt.length > 60000) throw new Error('prompt too long');
     // the chosen model, then the default one, then the light one (often free when the others are overloaded)
     const models = [...new Set([c.model || DEFAULT_MODEL, DEFAULT_MODEL, 'gemini-flash-lite-latest'])];
