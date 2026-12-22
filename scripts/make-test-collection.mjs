@@ -1,5 +1,5 @@
 // Dev only: a Reboxed collection of eight synthetic tracks of about two and a half minutes, with their
-// stems, so the DJ can be tested on long tracks without anyone's music:
+// stems, to try the editor without anyone's music:
 // node scripts/make-test-collection.mjs <folder>
 import { writeCollection } from '../src/main/fake-reboxed.js';
 
@@ -20,5 +20,5 @@ const TRACKS = [
   { title: 'Midnight Lanes', artist: 'Teo Static', bpm: 127, tonic: 4, genre: 'Techno', e: 0.7 },
 ];
 const features = (e) => [...Array(12).fill(0.3), 0.9, e, 0.5, e * 0.3, e, 0.6];
-await writeCollection(dir, TRACKS.map((t, i) => ({ ...t, id: `test-${i + 1}`, key: CAMELOT_MINOR[t.tonic], form: FORM, features: features(t.e) })));
+await writeCollection(dir, TRACKS.map((t, i) => ({ ...t, id: `test-${i + 1}`, key: CAMELOT_MINOR[t.tonic], form: FORM, features: features(t.e), mp3: i % 2 === 0 })));
 console.log(`${TRACKS.length} tracks in ${dir}`);

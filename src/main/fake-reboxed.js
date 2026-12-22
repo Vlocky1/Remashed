@@ -1,8 +1,9 @@
 // Tests only: small Reboxed collections made of synthetic dance tracks (kicks, bass, chords, a sung line,
-// in blocks like real ones), each with its stems, grid, phrases and stored waveform. The smoke plays one
-// without touching the user's collection; scripts/make-test-collection.mjs makes longer ones.
+// in blocks like real ones), each with its stems, grid, phrases and stored waveform. The self-test makes a
+// mashup of them without touching the user's collection; scripts/make-test-collection.mjs makes more.
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { MP3_DELAY, mp3Stream } from '../shared/mp3.js';
 
 const RATE = 22050;
 const STEMS = ['drums', 'bass', 'other', 'vocals'];
@@ -73,7 +74,14 @@ export function song(t, seed = 1234) {
   return { st, mix, dur, phrases, vocals: t.vocals ?? sung, grid: { bpm: t.bpm, firstBeat: t.first ?? 0, beat: 1 } };
 }
 
-/** Writes a collection where Reboxed keeps its own. tracks: what song() needs, with {id, title, artist, genre, key, stems, wave}. */
+/** A stem as Reboxed keeps it: MP3, 44.1 kHz stereo, with the silence the encoder puts in front. */
+async function stemMp3(x) {
+  const n = x.length * 2; const pcm = new Int16Array(n * 2); const at = (i) => Math.max(-32768, Math.min(32767, Math.round((x[i] ?? 0) * 32767)));
+  for (let i = 0; i < x.length; i++) { const a = at(i); const b = (a + at(i + 1)) >> 1; pcm.fill(a, i * 4, i * 4 + 2); pcm.fill(b, i * 4 + 2, i * 4 + 4); }
+  const e = await mp3Stream(44100, 192); e.add(pcm, 0, n); return Buffer.from(e.end());
+}
+
+/** Writes a collection where Reboxed keeps its own. tracks: what song() needs, with {id, title, artist, genre, key, stems, wave, mp3 (its stems)}. */
 export async function writeCollection(dir, tracks, playlists = []) {
   const music = join(dir, 'music'); await mkdir(music, { recursive: true }); await mkdir(join(dir, 'analysis'), { recursive: true });
   const lib = { version: 1, dbDir: dir, settings: {}, tracks: [], playlists };
@@ -83,21 +91,26 @@ export async function writeCollection(dir, tracks, playlists = []) {
     await writeFile(join(dir, 'analysis', `${t.id}.json`), JSON.stringify({ beatgrid: s.grid, phrases: { mood: 'mid', phrases: s.phrases }, ...(t.wave === false ? {} : { waveform: bands(s.mix) }), vocals: s.vocals }));
     if (t.stems === false) continue;
     const sd = join(dir, 'stems', `${t.artist} - ${t.title}`); await mkdir(sd, { recursive: true });
-    for (const k of STEMS) await writeFile(join(sd, `${k}.wav`), wav(s.st[k]));
-    await writeFile(join(sd, 'reboxed-stems.json'), JSON.stringify({ rate: RATE, frames: s.mix.length, stems: STEMS, quality: 'hq', format: 'wav', track: path, vocals: s.vocals }));
+    for (const k of STEMS) await writeFile(join(sd, `${k}.${t.mp3 ? 'mp3' : 'wav'}`), t.mp3 ? await stemMp3(s.st[k]) : wav(s.st[k]));
+    const env = { pps: 150, data: STEMS.map((k) => { const n = Math.floor(s.dur * 150); const e = new Uint8Array(n); for (let i = 0; i < n; i++) { let m = 0; for (let q = Math.round((i * RATE) / 150); q < Math.round(((i + 1) * RATE) / 150); q++) m = Math.max(m, Math.abs(s.st[k][q] ?? 0)); e[i] = Math.min(255, Math.round(m * 255)); } return Buffer.from(e).toString('base64'); }) };
+    await writeFile(join(sd, 'reboxed-stems.json'), JSON.stringify({ v: 2, rate: t.mp3 ? 44100 : RATE, frames: s.mix.length * (t.mp3 ? 2 : 1), stems: STEMS, quality: 'hq', format: t.mp3 ? 'mp3' : 'wav', ...(t.mp3 ? { mp3Delay: MP3_DELAY } : {}), track: path, vocals: s.vocals, env }));
   }
   await writeFile(join(dir, 'library.json'), JSON.stringify(lib));
   await writeFile(join(dir, 'location.json'), JSON.stringify({ database: null, stemsMode: 'database', stemsDir: null }));
   return dir;
 }
 
-/** The smoke's three tracks: short blocks, a voice before the first drop; the last one has no stems and no waveform. */
+/**
+ * The three tracks of the self-test: one that plays, one that sings (its stems in MP3, at another tempo and
+ * in another key), one without stems. Blocks of 32 beats, two drops each.
+ */
 export function makeFakeReboxed(dir) {
-  const form = [['INTRO', 2, 1, 0, 0.5, 0], ['UP', 8, 0, 0, 1, 0], ['CHORUS', 8, 1, 1, 1, 0], ['DOWN', 4, 0, 0, 1, 0], ['CHORUS', 8, 1, 1, 1, 0], ['OUTRO', 4, 1, 0, 0.4, 0]];
+  const plays = [['INTRO', 8, 1, 0, 0.5, 0], ['DOWN', 8, 0, 0, 1, 0], ['UP', 8, 0, 0, 1, 0], ['CHORUS', 16, 1, 1, 1, 0], ['DOWN', 8, 0, 0, 1, 1], ['CHORUS', 16, 1, 1, 1, 0], ['OUTRO', 8, 1, 0, 0.4, 0]];
+  const sings = [['INTRO', 8, 1, 0, 0.5, 1], ['DOWN', 8, 0, 0, 1, 1], ['CHORUS', 16, 1, 1, 1, 0], ['VERSE', 8, 1, 0.6, 1, 1], ['DOWN', 8, 0, 0, 1, 1], ['CHORUS', 16, 1, 1, 1, 0]];
   const tracks = [
-    { id: 'trk-a', title: 'Night Drive', artist: 'Smoke One', bpm: 150, key: '8A', tonic: 9, vocals: [[3.2, 13], [30, 36]], form, first: 0.025 },
-    { id: 'trk-b', title: 'Golden Hour', artist: 'Smoke Two', bpm: 152, key: '9A', tonic: 4, vocals: [[3.2, 15.8]], form },
-    { id: 'trk-c', title: 'No Stems Here', artist: 'Smoke Three', bpm: 155, key: '3B', tonic: 1, vocals: [], form, stems: false, wave: false },
+    { id: 'trk-a', title: 'Night Drive', artist: 'Smoke One', genre: 'Techno', bpm: 150, key: '8A', tonic: 9, form: plays, first: 0.025 },
+    { id: 'trk-b', title: 'Golden Hour', artist: 'Smoke Two', genre: 'Techno', bpm: 154, key: '3A', tonic: 10, form: sings, mp3: true },
+    { id: 'trk-c', title: 'No Stems Here', artist: 'Smoke Three', bpm: 155, key: '8A', tonic: 9, form: plays.slice(0, 4), stems: false, wave: false },
   ];
   return writeCollection(dir, tracks, [{ id: 'pl-1', type: 'folder', name: 'Smoke folder', children: [{ id: 'pl-2', type: 'playlist', name: 'Smoke list', trackIds: tracks.map((t) => t.id) }] }]);
 }

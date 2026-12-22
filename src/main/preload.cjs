@@ -1,42 +1,20 @@
 // What the page may ask of the main process.
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webFrame } = require('electron');
 
-const on = (channel) => (fn) => { const h = (_e, v) => fn(v); ipcRenderer.on(channel, h); return () => ipcRenderer.removeListener(channel, h); };
+const on = (channel) => (fn) => { const h = (_e, ...v) => fn(...v); ipcRenderer.on(channel, h); return () => ipcRenderer.removeListener(channel, h); };
+const ask = (channel) => (...args) => ipcRenderer.invoke(channel, ...args);
 
 contextBridge.exposeInMainWorld('rm', {
-  info: () => ipcRenderer.invoke('app:info'),
-  lib: {
-    load: () => ipcRenderer.invoke('lib:load'),
-    details: (ids) => ipcRenderer.invoke('lib:details', ids),
-    wave: (ids) => ipcRenderer.invoke('lib:wave', ids),
-    audio: (id, stem) => ipcRenderer.invoke('audio:read', id, stem),
-    artwork: (id) => ipcRenderer.invoke('lib:artwork', id),
-  },
-  sets: {
-    list: () => ipcRenderer.invoke('sets:list'),
-    save: (s) => ipcRenderer.invoke('sets:save', s),
-    remove: (id) => ipcRenderer.invoke('sets:remove', id),
-    dir: () => ipcRenderer.invoke('sets:dir'),
-    openFolder: () => ipcRenderer.invoke('open:folder', 'sets'),
-  },
-  ai: {
-    status: () => ipcRenderer.invoke('ai:status'),
-    configure: (o) => ipcRenderer.invoke('ai:configure', o),
-    ask: (p) => ipcRenderer.invoke('ai:ask', p),
-  },
-  mcp: { info: () => ipcRenderer.invoke('mcp:info') },
-  dj: { related: (artist) => ipcRenderer.invoke('dj:related', artist) },
-  voice: { list: () => ipcRenderer.invoke('voice:list'), say: (text, name, rate) => ipcRenderer.invoke('voice:say', text, name, rate) },
-  update: {
-    check: () => ipcRenderer.invoke('update:check'),
-    download: (asset) => ipcRenderer.invoke('update:download', asset),
-    install: (file) => ipcRenderer.invoke('update:install', file),
-    onProgress: (fn) => { const h = (_e, got, total) => fn([got, total]); ipcRenderer.on('update:progress', h); return () => ipcRenderer.removeListener('update:progress', h); },
-  },
-  onRpc: on('rpc:call'),
-  rpcReply: (r) => ipcRenderer.send('rpc:reply', r),
-  openExternal: (u) => ipcRenderer.invoke('open:external', u),
-  smokeDone: (r) => ipcRenderer.send('smoke:done', r),
-  devWrite: (name, bytes) => ipcRenderer.invoke('dev:write', name, bytes),
-  devShot: (name) => ipcRenderer.invoke('dev:shot', name),
+  info: ask('app:info'), asked: ask('app:asked'), close: ask('app:close'), onClosing: on('app:closing'),
+  setZoom: (f) => webFrame.setZoomFactor(Math.min(1.5, Math.max(0.7, Number(f) || 1))),
+  lib: { load: ask('lib:load'), stamp: ask('lib:stamp'), details: ask('lib:details'), stems: ask('lib:stems'), onStems: on('lib:stems-part'), audio: ask('audio:read'), artwork: ask('lib:artwork') },
+  project: { open: ask('proj:open'), save: ask('proj:save'), recents: ask('proj:recents'), forget: ask('proj:forget'), keep: ask('proj:keep'), kept: ask('proj:kept'), show: ask('proj:show'), onAsked: on('proj:asked') },
+  mashup: { ready: ask('mash:ready'), begin: ask('mash:begin'), pcm: ask('mash:pcm'), end: ask('mash:end'), cancel: ask('mash:cancel'), commit: ask('mash:commit'), list: ask('mash:list'), elsewhere: ask('mash:elsewhere'), show: ask('mash:show') },
+  look: ask('look:read'),
+  ai: { status: ask('ai:status'), configure: ask('ai:configure'), ask: ask('ai:ask') },
+  mcp: { info: ask('mcp:info') },
+  update: { check: ask('update:check'), download: ask('update:download'), install: ask('update:install'), onProgress: on('update:progress') },
+  onRpc: on('rpc:call'), rpcReply: (r) => ipcRenderer.send('rpc:reply', r),
+  openExternal: ask('open:external'),
+  smoke: { done: (r) => ipcRenderer.send('smoke:done', r), shot: ask('smoke:shot'), read: ask('smoke:read'), project: ask('smoke:project') },
 });

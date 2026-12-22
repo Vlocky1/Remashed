@@ -1,4 +1,4 @@
-// Remashed MCP server: lets your AI agent (Claude Code…) prepare the set in the running Remashed, instead of Gemini.
+// Remashed MCP server: lets your AI agent (Claude Code…) work on the mashup that is open in Remashed.
 // Claude Code starts it (stdio, one JSON-RPC message per line); it forwards each tool call to the
 // Remashed app through its local door (127.0.0.1, port + secret token in <userData>/mcp.json).
 // Run with Remashed's own executable: ELECTRON_RUN_AS_NODE=1 Remashed.exe server.mjs
@@ -6,24 +6,27 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import http from 'node:http';
 
-const VERSION = '0.1.0';
+const VERSION = '0.5.0';
 const dir = process.env.REMASHED_DIR || join(process.env.APPDATA || join(process.env.HOME || '', '.config'), 'Remashed');
 
 const str = (description) => ({ type: 'string', description });
 const num = (description) => ({ type: 'number', description });
+const yes = (description) => ({ type: 'boolean', description });
 const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
 const TOOLS = [
-  { name: 'get_set', description: 'The set being prepared in Remashed: its tracks in order (BPM, key, stems, where the vocals are) and each transition (style, length in beats, exit / entry in seconds, vocal clash warning). Start here.', inputSchema: obj({}) },
-  { name: 'get_collection', description: 'The Reboxed playlists (folders, playlists with their ids and track counts) and how many tracks have stems.', inputSchema: obj({}) },
-  { name: 'get_playlist', description: 'The tracks of a Reboxed playlist: id, title, artist, BPM, key, stems yes/no.', inputSchema: obj({ id: str('playlist id from get_collection') }, ['id']) },
-  { name: 'search_tracks', description: 'Find tracks of the collection by title, artist or genre (50 at most).', inputSchema: obj({ query: str('words to find'), stems: { type: 'boolean', description: 'only tracks with stems' } }, ['query']) },
-  { name: 'set_tracks', description: 'Replace the tracks of the set (in play order). Transitions of pairs that stay together are kept.', inputSchema: obj({ trackIds: { type: 'array', items: { type: 'string' } }, name: str('optional set name') }, ['trackIds']) },
-  { name: 'set_transition', description: 'Set the transition between two consecutive tracks of the set. style: fade, bass_swap, filter, cut or mashup (vocals of `to` over the instrumental of `from`: both need stems). out / in: point ids from plan_request (o1…, i1…, v1…) or seconds.', inputSchema: obj({ from: str('outgoing track id'), to: str('incoming track id'), style: { type: 'string', enum: ['fade', 'bass_swap', 'filter', 'cut', 'mashup'] }, beats: num('4, 8, 16, 32 or 64'), out: str('exit id or seconds'), in: str('entry id or seconds'), why: str('a few words') }, ['from', 'to']) },
-  { name: 'suggest_mashups', description: 'The tracks whose vocals fit best over this track\'s instrumental (key shift, tempo change, vocals), from the collection or only the set.', inputSchema: obj({ trackId: str('track id'), inSet: { type: 'boolean', description: 'only tracks of the set' } }, ['trackId']) },
-  { name: 'plan_request', description: 'The full request Remashed sends to Gemini for the set (tracks, grids, phrases, exit / entry points, vocals, mashup fits). Read it, decide like a DJ, then answer with apply_plan.', inputSchema: obj({ keepOrder: { type: 'boolean', description: 'keep the order of the set' } }) },
-  { name: 'apply_plan', description: 'Apply a plan in the JSON form plan_request asks for: {"order":[...],"transitions":[{"from":i,"to":j,"out":"o2","in":"v1","beats":32,"style":"mashup","why":"..."}]}. Points are checked and moved onto bars.', inputSchema: obj({ plan: str('the JSON answer'), keepOrder: { type: 'boolean', description: 'keep the order of the set' } }, ['plan']) },
-  { name: 'save_set', description: 'Save the set: Reboxed (extension REMASHED on) brings it in as a playlist whose transitions the Automix plays live.', inputSchema: obj({ name: str('optional name') }) },
+  { name: 'get_project', description: 'The mashup that is open: name, tempo, key, its tracks (parts of 32 beats: drop, break, groove; where someone sings), clips, actions and marks. Positions are in beats. Start here.', inputSchema: obj({}) },
+  { name: 'how_to', description: 'Every operation of the tool edit, the types of actions and the rules of a good mashup. Read it once before you edit.', inputSchema: obj({}) },
+  { name: 'search_tracks', description: "Find tracks of the user's collection by title, artist or genre (50 at most), or with fits: the ones whose voice goes best over the mashup that is open (tempo, key, how much is sung).", inputSchema: obj({ query: str('words to find'), fits: yes('sort by how well they go with the mashup'), stems: yes('only tracks with stems (needed to take a voice or an instrumental apart)') }) },
+  { name: 'add_track', description: 'Add a track of the collection to the mashup (6 at most). The first one gives its tempo and its key; the others are brought to them. Nothing plays until clips are placed: use propose or edit.', inputSchema: obj({ id: str('track id from search_tracks') }, ['id']) },
+  { name: 'propose', description: 'A whole arrangement made by Remashed, in place of the timeline. Ideas: breaks (voice on breaks and grooves, drops clean), hook (a piece of the voice on the drops too), short, switch (the last drop goes on with the other track), duet, swap (the tracks change places). turn 0, 1, 2… gives other choices.', inputSchema: obj({ idea: { type: 'string', enum: ['breaks', 'hook', 'short', 'switch', 'duet', 'swap'] }, turn: num('0, 1, 2…'), base: str('ref (A, B…) of the track that plays') }) },
+  { name: 'edit', description: 'Change the mashup with a list of operations, done in order as one step of undo. Each is checked; those that make no sense are left out and told. Operations: setTempo, setKey, setName, setAbout, removeTrack, setTrack, relink, addClip, moveClips, trimClips, splitClips, duplicateClips, deleteClips, setClips, addAction, setAction, deleteActions, setLane, insertTime, deleteTime, setMark, deleteMark, arrange, clear, addTrack, propose. Example: {"ops":[{"do":"addClip","track":"B","part":"vocals","at":64,"len":32,"from":128},{"do":"addAction","type":"echo","lane":"B:vocals","at":95,"len":1}]}. how_to gives their fields.', inputSchema: obj({ ops: { type: 'array', items: { type: 'object' } } }, ['ops']) },
+  { name: 'undo', description: 'Take back the last change.', inputSchema: obj({}) },
+  { name: 'redo', description: 'Do again what was taken back.', inputSchema: obj({}) },
+  { name: 'play', description: 'Play the mashup from a beat, or stop it.', inputSchema: obj({ from: num('beat (where it is by default)'), stop: yes('stop') }) },
+  { name: 'new_project', description: 'Start an empty mashup. The one that is open must have been saved.', inputSchema: obj({ name: str('its name') }) },
+  { name: 'save_project', description: 'Save the project (.rmshd).', inputSchema: obj({ name: str('optional name') }) },
+  { name: 'export_mp3', description: 'Make the MP3 of the mashup: Reboxed then has it in its collection, in the playlist Remashed. Takes some seconds.', inputSchema: obj({ kbps: { type: 'number', enum: [320, 256, 192] } }) },
 ];
 
 async function door() {
@@ -36,7 +39,7 @@ async function call(method, params) {
   const { port, token } = await door();
   const body = JSON.stringify({ method, params });
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, path: '/rpc', method: 'POST', headers: { 'Content-Type': 'application/json', 'x-remashed-token': token, 'Content-Length': Buffer.byteLength(body) }, timeout: 120000 }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/rpc', method: 'POST', headers: { 'Content-Type': 'application/json', 'x-remashed-token': token, 'Content-Length': Buffer.byteLength(body) }, timeout: 620000 }, (res) => {
       let data = '';
       res.setEncoding('utf8');
       res.on('data', (d) => { data += d; });
@@ -53,7 +56,7 @@ async function call(method, params) {
 async function runTool(name, args) {
   if (!TOOLS.some((t) => t.name === name)) throw new Error(`Unknown tool ${name}`);
   const result = await call(name, args ?? {});
-  return { content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result, null, 1) }] };
+  return { content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result) }] };
 }
 
 const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
@@ -67,7 +70,7 @@ async function onMessage(m) {
         protocolVersion: m.params?.protocolVersion || '2025-06-18',
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'remashed', version: VERSION },
-        instructions: 'Remashed prepares DJ sets for Reboxed: the order, each transition and mashups (vocals of one track over the instrumental of another, from local stems). Read get_set, use plan_request to get every detail, answer with apply_plan or set_transition, then save_set.',
+        instructions: "Remashed is a mashup editor: the voice of one track over the music of another, from the user's Reboxed collection (local stems). Read get_project and how_to, find tracks with search_tracks, add them with add_track, get a whole arrangement with propose, change it with edit, listen with play, then save_project and export_mp3.",
       });
     case 'ping': return reply({});
     case 'tools/list': return reply({ tools: TOOLS });
