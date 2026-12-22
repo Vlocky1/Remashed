@@ -1,9 +1,11 @@
 // The DJ screen: ask for something (or tap a vibe), it plays. What plays now, what the DJ says, what
-// comes next and how it will get there; Passer, pause, the voice, and the set kept for Reboxed.
+// comes next and how it will get there; a part skipped by hand, Passer, pause, the voice, and the set
+// kept for Reboxed.
 import { h, toast } from './dom.js';
+import { DjWave } from './dj-wave.js';
 import { energyOf } from '../shared/dj.js';
+import { kindName } from '../shared/mix.js';
 
-const STYLE = { mashup: '✦ Mashup', bass_swap: 'Échange des basses', filter: 'Filtre', cut: 'Coupure', fade: 'Fondu' };
 const fmt = (s) => (s == null || !Number.isFinite(s) ? '—' : `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`);
 const r1 = (x) => Math.round(x * 10) / 10;
 
@@ -15,6 +17,8 @@ export class DjView {
     this.line = ''; this.speaking = false;
     voice.onLine = (t) => { this.line = t; this.renderLine(); };
     session.addEventListener('change', (e) => { if (e.detail === 'pos') this.renderPos(); else this.render(); });
+    session.addEventListener('notice', (e) => toast(e.detail, { bad: true, ms: 9000 }));
+    this.wave = new DjWave({ landing: (t) => session.landing(t), jump: (t) => this.jump(t) });
     this.build();
   }
 
@@ -50,6 +54,13 @@ export class DjView {
     this.render();
   }
 
+  /** Skip a part of the track: a time (a click on the waveform), 'block' or 'mix'. */
+  jump(want) {
+    if (this.s.jump(want)) return;
+    const n = this.s.next;
+    if (n?.fired) toast('La transition est déjà en cours'); else if (!n) toast('Le DJ prépare encore la suite'); else if (want === 'mix' || want === 'block') toast('La transition arrive, il n\'y a plus rien à sauter');
+  }
+
   async cover(id, img) {
     if (!this.art.has(id)) this.art.set(id, this.app.api.lib.artwork(id).catch(() => null));
     const src = await this.art.get(id);
@@ -76,8 +87,10 @@ export class DjView {
     const t = s.cur.track;
     const img = h('img.dj-art', { alt: '' });
     this.cover(t.id, img);
-    this.posBar = h('div.dj-bar', {}, this.posFill = h('i'), this.posMark = h('b', { title: 'Transition prévue' }));
     this.posText = h('span.dj-time');
+    this.blockBtn = h('button.dj-btn', { title: 'Avancer d\'un bloc de 32 temps (touche →). La transition reste où elle est prévue.', onclick: () => this.jump('block') }, '» +32 TEMPS');
+    this.mixBtn = h('button.dj-btn', { title: 'Sauter jusqu\'à la transition prévue, sur le temps (touche Maj + →)', onclick: () => this.jump('mix') }, '⇥ À LA TRANSITION');
+    this.passBtn = h('button.dj-btn', { title: 'Mixer le morceau suivant dès le prochain bloc', onclick: () => { s.skip(); this.renderPos(); } }, '⏭ PASSER');
     this.lineEl = h('div.dj-line');
     const voiceBtn = h(`button.dj-btn${this.voice.enabled ? '.on' : ''}`, { title: 'La voix du DJ', onclick: () => { this.voice.enabled = !this.voice.enabled; if (!this.voice.enabled) this.voice.stop(); this.app.setCfg({ voice: this.voice.enabled }); this.render(); } }, this.voice.enabled ? '🎙 VOIX' : '🎙 MUET');
     this.stage.replaceChildren(h('div.dj-now', {},
@@ -87,13 +100,14 @@ export class DjView {
         h('div.dj-title', {}, t.title ?? ''),
         h('div.dj-artist', {}, t.artist ?? ''),
         h('div.dj-tags', {}, t.bpm ? h('span', {}, `${r1(t.bpm * (s.player.decks[s.cur.deck].rate ?? 1))} BPM`) : null, t.key ? h('span.key', {}, t.key) : null, t.genre ? h('span', {}, t.genre) : null, energyOf(t) != null ? h('span', { title: 'Énergie' }, `⚡ ${Math.round(energyOf(t) * 100)}`) : null),
-        this.posBar, this.posText,
         h('div.dj-ctrls', {},
           h('button.dj-play', { title: s.state === 'paused' ? 'Reprendre' : 'Pause', onclick: () => (s.state === 'paused' ? s.resume() : s.pause()) }, s.state === 'paused' ? '▶' : '❚❚'),
-          h('button.dj-btn', { title: 'Mixer le morceau suivant maintenant', onclick: () => s.skip(), disabled: !!s.next?.fired }, '⏭ PASSER'),
+          this.blockBtn, this.mixBtn, this.passBtn),
+        h('div.dj-ctrls.small', {},
           voiceBtn,
           h('button.dj-btn', { title: 'Garder ce set : Reboxed le reçoit en playlist, avec ses transitions', onclick: () => this.keep() }, '★ GARDER CE SET'),
           h('button.dj-btn', { title: 'Arrêter le DJ', onclick: () => s.stop() }, '■')))),
+    h('div.dj-track', {}, this.wave.el, this.posText),
     this.lineEl);
     this.renderLine(); this.renderPos(); this.renderSide();
   }
@@ -106,16 +120,15 @@ export class DjView {
 
   renderPos() {
     const s = this.s;
-    if (!s.cur || !this.posFill?.isConnected) return;
-    const d = s.player.decks[s.cur.deck];
-    const len = s.cur.track.duration || d.length / 44100 || 1;
-    const at = s.player.now(s.cur.deck);
-    this.posFill.style.width = `${Math.min(100, (at / len) * 100)}%`;
-    const exit = s.next?.plan?.outAt;
-    this.posMark.style.display = exit ? '' : 'none';
-    if (exit) this.posMark.style.left = `${(exit / len) * 100}%`;
-    const left = exit ? exit - at : null;
-    this.posText.textContent = `${fmt(at)} / ${fmt(len)}${s.next?.fired ? ' · transition en cours' : left != null && left > 0 ? ` · transition dans ${fmt(left)}` : ''}`;
+    if (!s.cur || !this.posText?.isConnected) return;
+    const d = s.player.decks[s.cur.deck]; const { next } = s;
+    const len = d.length / 44100 || s.cur.track.duration || 1;
+    const at = s.player.now(s.cur.deck); const plan = next?.plan ?? null; const fired = !!next?.fired;
+    this.wave.show(s.cur.S, len, { at, plan, fired, name: kindName(plan?.kind) ?? '' });
+    const left = plan ? (plan.outAt - at) / (d.rate || 1) : null;
+    this.posText.textContent = `${fmt(at)} / ${fmt(len)} · ${fired ? 'transition en cours' : left == null ? 'le DJ prépare la suite…' : `transition dans ${fmt(Math.max(0, left))}`}`;
+    this.blockBtn.disabled = !s.landing('block'); this.mixBtn.disabled = !s.landing('mix');
+    this.passBtn.disabled = fired || s.hurry; this.passBtn.textContent = s.hurry && !fired ? '⏭ AU PROCHAIN BLOC…' : '⏭ PASSER';
   }
 
   renderSide() {
@@ -126,7 +139,7 @@ export class DjView {
         h('span.n', {}, i + 1),
         h('div.t', {}, h('b', {}, q.track.title), h('span', {}, q.track.artist ?? ''),
           h('small', {}, [q.track.bpm ? `${r1(q.track.bpm)} BPM` : '', q.track.key ?? '', ...(q.why ?? [])].filter(Boolean).join(' · '))),
-        plan ? h(`span.dj-style${plan.style === 'mashup' ? '.mash' : ''}`, { title: (plan.why ?? []).join(' · ') }, STYLE[plan.style] ?? plan.style) : null);
+        plan ? h(`span.dj-style${plan.kind === 'mashup' ? '.mash' : ''}`, { title: (plan.why ?? []).join(' · ') }, kindName(plan.kind)) : null);
     });
     const hist = s.played.slice(0, -1).slice(-8).reverse().map((id) => { const t = this.app.byId.get(id); return t ? h('div.dj-h', {}, h('b', {}, t.title), h('span', {}, t.artist ?? '')) : null; });
     this.side.replaceChildren(...[

@@ -20,7 +20,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const srcRoot = normalize(join(here, '..'));
 const smoke = process.argv.includes('--smoke');
 const djtest = !smoke && process.argv.includes('--djtest') && !!process.env.REMASHED_DJTEST_OUT; // dev only: see app.djTest()
-const appDir = join(app.getPath('appData'), smoke ? 'Remashed-smoke' : 'Remashed');
+const appDir = djtest ? join(process.env.REMASHED_DJTEST_OUT, 'profile') : join(app.getPath('appData'), smoke ? 'Remashed-smoke' : 'Remashed');
 app.setPath('userData', appDir);
 if (process.platform === 'win32') app.setAppUserModelId('com.remashed.app');
 
@@ -40,12 +40,13 @@ const securityLog = (m) => console.warn('[security]', m);
 
 function createWindow() {
   win = new BrowserWindow({
+    show: !smoke && !djtest, // tests run in a hidden window, out of the way
     width: 1500, height: 920, minWidth: 1100, minHeight: 680, backgroundColor: '#0e0e0f', title: 'Remashed', icon: join(srcRoot, 'renderer', 'assets', 'icon.png'),
     webPreferences: { preload: join(here, 'preload.cjs'), contextIsolation: true, sandbox: true, backgroundThrottling: false },
   });
   win.removeMenu();
   if (djtest) win.webContents.on('console-message', (e) => process.stderr.write(`[page] ${e.message}\n`));
-  if (!smoke) win.maximize(); // full screen in a window, like Reboxed
+  if (!smoke && !djtest) win.maximize(); // full screen in a window, like Reboxed
   hardenContents(win.webContents, { log: securityLog });
   win.on('closed', () => { win = null; });
   win.loadURL(`app://rm/renderer/index.html${smoke ? '?smoke=1' : djtest && !app.isPackaged ? '?djtest=1' : ''}`);
@@ -53,7 +54,7 @@ function createWindow() {
 
 function registerIpc() {
   guardIpc(ipcMain, { log: securityLog });
-  ipcMain.handle('app:info', () => ({ version: app.getVersion(), smoke, packaged: app.isPackaged, djtestSeconds: djtest ? Number(process.env.REMASHED_DJTEST_SECONDS || 200) : 0 }));
+  ipcMain.handle('app:info', () => ({ version: app.getVersion(), smoke, packaged: app.isPackaged, djtestSeconds: djtest ? Number(process.env.REMASHED_DJTEST_SECONDS || 200) : 0, djtestVoice: djtest && process.env.REMASHED_DJTEST_VOICE === '1', djtestAsk: (djtest && process.env.REMASHED_DJTEST_ASK) || '' }));
   const updater = new Updater({
     version: app.getVersion(), fetch: (url, opts) => net.fetch(url, opts), tempDir: app.getPath('temp'),
     send: (ch, ...args) => { if (win && !win.isDestroyed()) win.webContents.send(ch, ...args); },
@@ -71,6 +72,11 @@ function registerIpc() {
       const [a, s] = await Promise.all([data.analysis(id), data.stems(id)]);
       out[id] = { analysis: a, stems: s ? { vocals: s.vocals, playable: s.playable, quality: s.quality, format: s.format, mp3Delay: s.mp3Delay, rate: s.rate } : null };
     }
+    return out;
+  });
+  ipcMain.handle('lib:wave', async (_e, ids) => {
+    const out = {};
+    await Promise.all((Array.isArray(ids) ? ids : []).slice(0, 20).map(async (id) => { if (data.track(id)) out[id] = await data.wave(id); }));
     return out;
   });
   ipcMain.handle('audio:read', async (_e, id, stem) => {

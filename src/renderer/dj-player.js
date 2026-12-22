@@ -1,6 +1,9 @@
-// The two decks seen from the page: tracks and stems decoded and handed to the audio thread
-// (dj-processor.js), transitions that start on the sample where the outgoing track reaches its exit, and
-// the music turned down while the DJ talks.
+// The two decks seen from the page: tracks and stems decoded, listened to (pcm-worker.js) and handed to the
+// audio thread (dj-processor.js), which plays the transitions on its own; the music turned down while the
+// DJ talks.
+import { heard, real } from '../shared/study.js';
+import { holes } from '../shared/pcm.js';
+
 export const RATE = 44100;
 const STEMS = ['drums', 'bass', 'other', 'vocals'];
 
@@ -8,35 +11,43 @@ export class DjPlayer extends EventTarget {
   constructor(api) {
     super();
     this.api = api; // window.rm
-    this.ctx = null; this.node = null; this.master = null;
+    this.ctx = null; this.node = null; this.master = null; this.out = null; // master: the music, out: with the DJ's voice
     this.decks = [{ pos: 0, playing: false, rate: 1 }, { pos: 0, playing: false, rate: 1 }];
-    this.seq = 0; this.waiting = new Map(); this.reportedAt = 0;
+    this.seq = 0; this.waiting = new Map(); this.want = [0, 0]; this.reportedAt = 0;
+    this.x = null; // beats from the line of the transition that waits or plays
   }
 
   async init() {
     if (this.node) { if (this.ctx.state === 'suspended' && !this.paused) await this.ctx.resume(); return; }
+    this.starting ??= this.make();
+    await this.starting;
+  }
+
+  async make() {
     this.ctx = new AudioContext({ sampleRate: RATE, latencyHint: 'playback' });
     await this.ctx.audioWorklet.addModule('dj-processor.js');
-    this.node = new AudioWorkletNode(this.ctx, 'dj-processor', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
-    this.master = this.ctx.createGain();
-    const limiter = this.ctx.createDynamicsCompressor();
-    limiter.threshold.value = -3; limiter.ratio.value = 12; limiter.attack.value = 0.003; limiter.release.value = 0.15;
+    const node = new AudioWorkletNode(this.ctx, 'dj-processor', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    this.master = this.ctx.createGain(); this.out = this.ctx.createGain(); this.out.connect(this.ctx.destination);
     this.meter = this.ctx.createAnalyser(); this.meter.fftSize = 2048;
-    this.node.connect(this.master).connect(limiter).connect(this.ctx.destination);
-    limiter.connect(this.meter);
-    this.node.port.onmessage = (e) => this.onMessage(e.data);
-    this.worker ??= new Worker('pcm-worker.js'); // ready before the first track
+    node.connect(this.master).connect(this.out); // the audio thread already holds the peaks down
+    this.master.connect(this.meter);
+    node.port.onmessage = (e) => this.onMessage(e.data);
+    this.worker = new Worker('pcm-worker.js', { type: 'module' });
+    this.worker.onmessage = (e) => { const p = this.waiting.get(e.data.id); this.waiting.delete(e.data.id); if (e.data.error) p?.reject(new Error(e.data.error)); else p?.resolve(e.data); };
+    this.worker.onerror = (e) => { for (const [k, p] of this.waiting) if (p.worker) { this.waiting.delete(k); p.reject(new Error(e.message || 'worker')); } };
+    this.node = node;
   }
 
   onMessage(m) {
     if (m.type === 'pos') {
       m.decks.forEach((d, i) => Object.assign(this.decks[i], d, { sec: d.pos / RATE }));
-      this.reportedAt = m.t;
+      this.reportedAt = m.t; this.x = m.x; this.limit = m.limit;
       this.dispatchEvent(new CustomEvent('pos', { detail: this.decks }));
-    } else if (m.type === 'loaded') { this.waiting.get(m.id)?.(); this.waiting.delete(m.id); } else if (m.type === 'fired') this.dispatchEvent(new CustomEvent('fired', { detail: m })); else if (m.type === 'ended') this.dispatchEvent(new CustomEvent('ended', { detail: m.deck }));
+    } else if (m.type === 'loaded') { this.waiting.get(m.id)?.resolve(); this.waiting.delete(m.id); } else if (m.type === 'ended') this.dispatchEvent(new CustomEvent('ended', { detail: m.deck })); else this.dispatchEvent(new CustomEvent(m.type, { detail: m })); // fired, mixed
   }
 
   post(m, transfer = []) { this.node.port.postMessage(m, transfer); }
+  wait(id, worker = false) { return new Promise((resolve, reject) => this.waiting.set(id, { resolve, reject, worker })); }
 
   async decode(id, stem = null) {
     const t0 = performance.now();
@@ -47,22 +58,15 @@ export class DjPlayer extends EventTarget {
     return buf;
   }
 
-  /**
-   * Sum of AudioBuffers as one stereo 16-bit layer (half the memory of floats), made in a worker so the
-   * screen never freezes while a track is prepared.
-   */
-  async layer(buffers, offset = 0) {
+  /** Sum of AudioBuffers as one stereo 16-bit layer. about: the track, to listen to it (see pcm-worker.js). */
+  async layer(buffers, offset = 0, about = null) {
     const t0 = performance.now();
     const chans = buffers.map((b) => [b.getChannelData(0).slice(), b.getChannelData(Math.min(1, b.numberOfChannels - 1)).slice()]);
-    this.worker ??= new Worker('pcm-worker.js');
-    const id = ++this.seq;
-    const r = await new Promise((resolve, reject) => {
-      const on = (e) => { if (e.data.id !== id) return; this.worker.removeEventListener('message', on); if (e.data.error) reject(new Error(e.data.error)); else resolve(e.data); };
-      this.worker.addEventListener('message', on);
-      this.worker.postMessage({ id, chans }, chans.flat().map((a) => a.buffer));
-    });
-    if (this.timing) this.timing.push(`pcm ${buffers.length} → ${Math.round(performance.now() - t0)} ms`);
-    return { data: r.data, frames: r.frames, offset };
+    const id = ++this.seq; const done = this.wait(id, true);
+    this.worker.postMessage({ id, chans, about, rate: RATE, from: Math.round(offset) }, chans.flat().map((a) => a.buffer));
+    const r = await done;
+    if (this.timing) this.timing.push(`pcm ${buffers.length}${about ? ' + listen' : ''} → ${Math.round(performance.now() - t0)} ms`);
+    return { data: r.data, frames: r.frames, offset, heard: r.heard, power: r.power };
   }
 
   /** The stems of a track as two layers: instrumental (drums + bass + other) and vocals. */
@@ -74,47 +78,53 @@ export class DjPlayer extends EventTarget {
   }
 
   /**
-   * Put a track on a deck (not playing): the whole track, or its stems (instrumental + vocals).
-   * o: {stems: details.stems | null, pos (s), rate, pitch, params: {gain, bass, hp}, gains: {inst, vox, full}}
+   * Put a track on a deck (not playing), decoded and listened to. o: {S (what is known of it on paper, see
+   * study.js), about: {t, a} (the same, for the worker), pos (s), params}. Returns what is known of it now.
    */
   async load(deck, track, o = {}) {
+    const my = ++this.want[deck]; // a later load of this deck, or a stop, wins
     await this.init();
-    const layers = o.stems ? await this.stemLayers(track.id, o.stems) : { full: await this.layer([await this.decode(track.id)]) };
-    for (const [k, g] of Object.entries(o.gains ?? {})) if (layers[k]) layers[k].gain = g;
-    const length = Math.max(...Object.values(layers).map((l) => l.frames - l.offset));
-    const id = ++this.seq;
-    const done = new Promise((r) => this.waiting.set(id, r));
-    this.post({ type: 'load', deck, id, layers, length, pos: (o.pos ?? 0) * RATE, rate: o.rate ?? 1, pitch: o.pitch ?? 0, params: { gain: 1, bass: 1, hp: 0, ...(o.params ?? {}) } }, Object.values(layers).map((l) => l.data));
+    const full = await this.layer([await this.decode(track.id)], 0, o.about ?? null);
+    if (my !== this.want[deck]) throw new Error('replaced');
+    const S = o.S ? heard(o.S, full.heard) : null; const length = full.frames; const pos = o.pos ?? 0;
+    const id = ++this.seq; const done = this.wait(id);
+    this.post({ type: 'load', deck, id, layers: { full: { data: full.data, frames: full.frames } }, length, pos: pos * RATE, trim: S?.trim ?? 1, ...(S ? { beat: (60 / S.bpm) * RATE, line: real(S, S.blocks[0].at) * RATE } : {}), params: { gain: 1, ...(o.params ?? {}) } }, [full.data]);
     await done;
-    Object.assign(this.decks[deck], { id: track.id, layers: Object.keys(layers), pos: (o.pos ?? 0) * RATE, sec: o.pos ?? 0, rate: o.rate ?? 1, length });
-    return length / RATE;
+    Object.assign(this.decks[deck], { id: track.id, layers: ['full'], pos: pos * RATE, sec: pos, rate: 1, length, power: full.power });
+    return S;
   }
 
-  /** The stems of the track playing on a deck, added under it and swapped in (for a mashup). */
+  /**
+   * The stems of the track on a deck, in place of the whole track (the same sound, taken apart). Stems that
+   * are silent where the track is not are refused (the error has `gone`, in seconds): the track stays whole.
+   */
   async addStems(deck, track, stems) {
     if (this.decks[deck].layers?.includes('vox')) return;
-    const l = await this.stemLayers(track.id, stems);
-    l.inst.gain = 0; l.vox.gain = 0;
-    this.post({ type: 'layers', deck, layers: l }, [l.inst.data, l.vox.data]);
-    for (const [param, to] of [['full', 0], ['inst', 1], ['vox', 1]]) this.post({ type: 'move', deck, param, to, at: 0.01, dur: 0.06 });
-    setTimeout(() => this.post({ type: 'drop', deck, names: ['full'] }), 300);
+    const my = this.want[deck]; const l = await this.stemLayers(track.id, stems);
+    if (my !== this.want[deck]) throw new Error('replaced');
+    const gone = holes(this.decks[deck].power, [l.inst.power, l.vox.power]);
+    if (gone >= 0.5) throw Object.assign(new Error(`les stems de « ${track.title} » ont des trous (${Math.round(gone) || 1} s de silence), refais-les en HQ dans Reboxed`), { gone });
+    const layers = Object.fromEntries(Object.entries(l).map(([k, x]) => [k, { data: x.data, frames: x.frames, offset: x.offset }]));
+    this.post({ type: 'layers', deck, layers }, [l.inst.data, l.vox.data]);
     this.decks[deck].layers = ['inst', 'vox'];
   }
 
-  play(deck, pos = null) { this.post({ type: 'play', deck, ...(pos != null ? { pos: pos * RATE } : {}) }); }
-  stopDeck(deck) { this.post({ type: 'stop', deck }); Object.assign(this.decks[deck], { id: null, playing: false, layers: [] }); }
+  play(deck, pos = null) { this.post({ type: 'play', deck, ...(pos != null ? { pos: Math.max(0, pos) * RATE } : {}) }); }
+  stopDeck(deck) { this.want[deck]++; this.post({ type: 'stop', deck }); Object.assign(this.decks[deck], { id: null, playing: false, layers: [] }); }
   set(deck, param, value) { this.post({ type: 'set', deck, param, value }); }
-  move(deck, param, to, at = 0, dur = 0) { this.post({ type: 'move', deck, param, to, at, dur }); }
-  seek(deck, sec) { this.post({ type: 'seek', deck, pos: sec * RATE }); }
+  /** So many seconds ahead (or back), done on the next beat. */
+  jump(deck, s) { this.post({ type: 'jump', deck, by: s * RATE }); }
 
   /**
-   * When `deck` reaches `at` (s): `start` {deck, pos (s)} starts and `moves` begin (seconds from then;
-   * deck 'a' = the one reaching the point, 'b' = the other). Returns its id (for cancel).
+   * A transition (mix.js) from a deck to the other one: it waits for its place in the outgoing track, then
+   * says 'fired' when the incoming track starts and 'mixed' when the outgoing one is out. Returns its id.
    */
-  when(deck, at, start, moves = []) {
-    const id = `w${++this.seq}`;
-    const other = 1 - deck;
-    this.post({ type: 'when', id, deck, pos: at * RATE, start: start ? { deck: start.deck ?? other, pos: start.pos * RATE, ratio: start.ratio ?? null } : null, moves: moves.map((m) => ({ ...m, deck: m.deck === 'a' ? deck : m.deck === 'b' ? other : m.deck })) });
+  mix(a, plan) {
+    const { A, B, line } = plan; const id = `m${++this.seq}`; const mash = plan.kind === 'mashup';
+    this.post({
+      type: 'mix', id, a, b: 1 - a, lineA: real(A, line.a) * RATE, lineB: real(B, line.b) * RATE, beatA: (60 / A.bpm) * RATE, beatB: (60 / B.bpm) * RATE,
+      x0: -plan.pre, x1: Math.max(plan.post, 0.1), free: plan.free, soft: mash, straight: mash ? plan.straight ?? -0.05 : null, pitch: plan.shift || 0, curves: { a: plan.a, b: plan.b },
+    });
     return id;
   }
   cancel(id) { if (id) this.post({ type: 'cancel', id }); }
@@ -138,7 +148,7 @@ export class DjPlayer extends EventTarget {
   duck(on) {
     if (!this.master) return;
     const g = this.master.gain; const t = this.ctx.currentTime;
-    g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); g.linearRampToValueAtTime(on ? 0.4 : 1, t + (on ? 0.25 : 0.6));
+    g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); g.linearRampToValueAtTime(on ? 0.5 : 1, t + (on ? 0.25 : 0.6));
   }
 
   async pause() { this.paused = true; await this.ctx?.suspend(); }

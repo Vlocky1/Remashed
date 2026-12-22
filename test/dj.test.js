@@ -1,13 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRequest, describeRequest, djPool, pickNext, pickFirst, planTransition, transitionMoves, exitPoint, rateFor, energyOf } from '../src/shared/dj.js';
+import { parseRequest, describeRequest, djPool, pickNext, pickFirst, rankNext, nextScore, energyOf } from '../src/shared/dj.js';
 import { sayTitle, introLine, nextLine } from '../src/shared/dj-lines.js';
 
 const genres = ['Rawstyle', 'Frenchcore', 'Pop', 'Schranz', 'Techno'];
 const grid = (bpm) => ({ bpm, firstBeat: 0, beat: 1 });
 const feat = (e) => [...Array(13).fill(0.5), e, 0.5, e * 0.3, e, 0.6];
 const T = (id, o) => ({ id, title: `Song ${id}`, artist: `Artist ${id}`, duration: 240, beatgrid: grid(o.bpm), features: feat(o.e ?? 0.5), ...o });
-const phrases = (dur, bpm) => { const bar = 240 / bpm; const out = []; let t = 0; let n = 0; while (t + 16 * bar <= dur) { out.push({ start: t, end: t + 16 * bar, bars: 16, label: n === 0 ? 'INTRO' : t + 32 * bar > dur ? 'OUTRO' : 'VERSE' }); t += 16 * bar; n++; } return out; };
 
 test('a request in plain French: genres of the collection, energy, tempo, mashups', () => {
   const r = parseRequest('du rawstyle qui monte, plein de mashups vers 150 bpm', { genres });
@@ -27,7 +26,7 @@ test('the pool keeps what the request names when there is enough of it', () => {
   assert.equal(djPool(tracks, { genres: [] }).length, 10); // the track without a key is never played
 });
 
-test('next track: never past 8 % of tempo, never twice, keys that fit first, the energy asked for', () => {
+test('next track: never past 6 % of tempo, never twice, keys that fit first, the energy asked for', () => {
   const cur = T('a', { bpm: 128, key: '8A', e: 0.4 });
   const pool = [cur, T('far', { bpm: 150, key: '8A' }), T('clash', { bpm: 128, key: '2B', e: 0.4 }), T('fit', { bpm: 127, key: '9A', e: 0.45 }), T('up', { bpm: 129, key: '8A', e: 0.9 })];
   const up = pickNext(cur, pool, { req: { energy: 'up' }, rnd: () => 0, n: 3 });
@@ -39,32 +38,16 @@ test('next track: never past 8 % of tempo, never twice, keys that fit first, the
   assert.ok(pickFirst(pool, { energy: 'up' }, { rnd: () => 0.5 }));
 });
 
-test('transition: a mashup when the voice fits, a blend otherwise, a cut when tempos are far apart', () => {
-  const a = T('a', { bpm: 128, key: '8A' }); const b = T('b', { bpm: 128, key: '8A' }); const c = T('c', { bpm: 145, key: '8A' });
-  const ph = phrases(240, 128);
-  const stems = (v) => ({ playable: true, vocals: v });
-  const A = { phrases: ph, stems: stems([[20, 30]]) }; const B = { phrases: ph, stems: stems([[60, 120]]) };
-  const m = planTransition(a, b, A, B, { from: 0 });
-  assert.equal(m.style, 'mashup');
-  assert.ok(m.inAt >= 59 && m.inAt <= 61, String(m.inAt));
-  assert.ok(m.outAt >= 75 && m.outAt <= 240 - m.blend, String(m.outAt));
-  const noMash = planTransition(a, b, A, B, { from: 0, mashups: 'none' });
-  assert.ok(['bass_swap', 'filter'].includes(noMash.style));
-  assert.equal(planTransition(a, c, A, { phrases: ph }, { from: 0 }).style, 'cut');
-  // after two mashups, a breather
-  assert.notEqual(planTransition(a, b, A, B, { from: 0, lastStyles: ['mashup', 'fade'] }).style, 'mashup');
-});
-
-test('moves stay inside the blend; the exit leaves room for it', () => {
-  for (const style of ['mashup', 'bass_swap', 'filter', 'cut', 'fade']) {
-    const plan = { style, beats: 32, blend: 15 };
-    for (const m of transitionMoves(plan)) assert.ok(m.at >= 0 && m.at + m.dur <= 15 + 1e-9 && ['a', 'b'].includes(m.deck), `${style} ${JSON.stringify(m)}`);
-  }
-  const a = T('a', { bpm: 128, key: '8A' });
-  const x = exitPoint(a, phrases(240, 128), 0, 15);
-  assert.ok(x >= 75 && x <= 225, String(x));
-  assert.equal(Math.round(rateFor(87, 174) * 1000), 1000);
-  assert.ok(Math.abs(rateFor(124, 128) - 128 / 124) < 1e-9);
+test('ranking: everything that may follow, best first; tempos too far apart only when asked', () => {
+  const cur = T('a', { bpm: 150, key: '8A', genre: 'Rawstyle' });
+  const pool = [cur, T('same', { bpm: 150, key: '8A', genre: 'Rawstyle' }), T('near', { bpm: 152, key: '9A', genre: 'Rawstyle' }), T('other', { bpm: 145, key: '3B', genre: 'Pop' }), T('half', { bpm: 75, key: '8A', genre: 'Rap' }), T('far', { bpm: 128, key: '8A' })];
+  const l = rankNext(cur, pool, { rnd: () => 0, not: new Set(['near']) }).map((x) => x.track.id);
+  assert.equal(l[0], 'same'); assert.deepEqual(new Set(l), new Set(['same', 'other', 'half']));
+  assert.ok(rankNext(cur, pool, { rnd: () => 0, anyTempo: true }).some((x) => x.track.id === 'far'));
+  // another version of a song played a moment ago goes to the end of the list, whatever its name says after the song
+  const versions = ['Popopop (Someone Remix)', 'Popopop - Extended Mix', 'Pop', '(No) Way'].map((title, i) => T('wxyz'[i], { title, bpm: 150, key: '8A' })); const order = (titles) => rankNext(cur, versions, { rnd: () => 0, titles }).map((x) => x.track.id);
+  assert.equal(order([]).join(), 'w,x,y,z'); assert.equal(order(['Popopop']).join(), 'y,z,w,x'); assert.equal(order(['Pop', '']).join(), 'w,x,z,y');
+  assert.equal(nextScore(cur, pool[5], {}), null); assert.ok(nextScore(cur, pool[1], {}).score > nextScore(cur, pool[3], {}).score);
   assert.equal(energyOf({ features: [] }), null);
 });
 

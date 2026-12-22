@@ -10,7 +10,7 @@ export const STEMS = ['drums', 'bass', 'other', 'vocals'];
 const META_FILES = ['reboxed-stems.json', 'rbclone-stems.json', 'meta.json'];
 const safe = (id) => String(id).replace(/[^\w-]/g, '_');
 const trackName = (p) => basename(p, extname(p));
-const TRACK_FIELDS = ['id', 'title', 'artist', 'genre', 'bpm', 'key', 'duration', 'beatgrid', 'cues', 'features', 'path', 'artwork', 'rating', 'missing'];
+const TRACK_FIELDS = ['id', 'title', 'artist', 'genre', 'bpm', 'key', 'duration', 'beatgrid', 'cues', 'features', 'path', 'source', 'artwork', 'rating', 'missing'];
 
 export class ReboxedData {
   /** @param {string} appDir Reboxed's app folder (%APPDATA%/Reboxed) */
@@ -75,6 +75,14 @@ export class ReboxedData {
     try {
       const a = JSON.parse(await readFile(join(this.databaseDir, 'analysis', `${safe(id)}.json`), 'utf8'));
       return { beatgrid: a.beatgrid ?? null, phrases: a.phrases?.phrases ?? [], mood: a.phrases?.mood ?? null, loudness: a.loudness ?? null };
+    } catch { return null; }
+  }
+
+  /** What the DJ reads to count a track's blocks: {waveform: {pps, low, mid, high (base64)}, vocals: [[start, end] s]}. */
+  async wave(id) {
+    try {
+      const a = JSON.parse(await readFile(join(this.databaseDir, 'analysis', `${safe(id)}.json`), 'utf8'));
+      return { waveform: a.waveform?.low ? { pps: a.waveform.pps, low: a.waveform.low, mid: a.waveform.mid, high: a.waveform.high } : null, vocals: Array.isArray(a.vocals) ? a.vocals : null };
     } catch { return null; }
   }
 

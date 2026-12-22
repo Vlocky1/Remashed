@@ -11,6 +11,7 @@ import { DjPlayer } from './dj-player.js';
 import { DjVoice } from './dj-voice.js';
 import { DjSession } from './dj-session.js';
 import { DjView } from './dj-view.js';
+import { kickAt } from '../shared/beats.js';
 
 const rm = window.rm;
 const STYLE_NAMES = { fade: 'Fondu', bass_swap: 'Bass swap', filter: 'Filtre', cut: 'Cut', mashup: '✦ Mashup' };
@@ -86,7 +87,9 @@ class App {
     this.renderTree();
     rm.onRpc((m) => this.rpc(m));
     window.addEventListener('keydown', (e) => { if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); this.save(); } if (e.key === 'Escape') this.preview.stop();
-      if (e.code === 'Space' && this.tab === 'dj' && !/^(INPUT|SELECT|TEXTAREA|BUTTON)$/.test(document.activeElement?.tagName ?? '')) { e.preventDefault(); if (this.dj.state === 'paused') this.dj.resume(); else this.dj.pause(); } });
+      const on = document.activeElement?.tagName ?? ''; if (this.tab !== 'dj' || /^(INPUT|SELECT|TEXTAREA)$/.test(on)) return;
+      if (e.code === 'Space' && on !== 'BUTTON') { e.preventDefault(); if (this.dj.state === 'paused') this.dj.resume(); else this.dj.pause(); }
+      if (e.code === 'ArrowRight' && this.dj.state === 'playing') { e.preventDefault(); this.djView.jump(e.shiftKey ? 'mix' : 'block'); } });
     window.addEventListener('focus', () => this.refreshSets());
     if (new URLSearchParams(location.search).has('smoke')) this.smoke();
     if (new URLSearchParams(location.search).has('djtest')) this.djTest();
@@ -574,7 +577,7 @@ class App {
         if (this.preview.playing === key) { this.preview.stop(); return; }
         const tb = s.track; const entry = mashupEntry(tb, this.vocals(tb.id));
         const def = this.defaultTransition(a.id, tb.id);
-        try { await this.preview.play(key, this.full(a.id), tb, { ...def, style: 'mashup', beats: 32, inAt: entry?.at ?? 0 }, this.details.get(a.id), this.details.get(tb.id)); } catch (err) { toast(`Aperçu impossible : ${err.message}`, { bad: true }); }
+        try { await this.preview.play(key, this.full(a.id), tb, { ...def, style: 'mashup', beats: 32, inAt: entry?.at ?? 0 }, this.details.get(a.id), this.details.get(tb.id)); } catch (err) { this.preview.stop(); toast(`Aperçu impossible : ${err.message}`, { bad: true }); }
       } }, '▶'),
       h('button.gbtn', { title: 'Mettre ce mashup dans le set, juste après', onclick: () => this.useMashup(a.id, s.track.id) }, 'UTILISER'))));
   }
@@ -645,55 +648,39 @@ class App {
   }
 
   // ---------------------------------------------------------------- dev: the DJ on the real collection
-  /** Plays ~3 min with a transition every ~30 s, records the sound, reports each transition. */
+  /** Plays with the real settings and skips by hand to each transition; records the sound, reports each one. */
   async djTest() {
-    const report = { steps: [] }; const mixes = []; const long = [];
-    new PerformanceObserver((l) => { for (const e of l.getEntries()) if (e.duration > 80) long.push(Math.round(e.duration)); }).observe({ entryTypes: ['longtask'] });
-    this.showTab('dj');
-    this.voice.enabled = false; this.dj.minPlay = 22; this.dj.maxPlay = 34; this.dj.margin = 10; this.dj.mashPref = null;
-    const t0 = performance.now();
-    await this.djPlayer.init();
-    await this.djPlayer.ctx.setSinkId({ type: 'none' }); // silent: only recorded
-    const dest = this.djPlayer.ctx.createMediaStreamDestination();
-    this.djPlayer.master.connect(dest);
-    const rec = new MediaRecorder(dest.stream, { mimeType: 'audio/webm;codecs=opus', audioBitsPerSecond: 128000 });
-    const chunks = []; rec.ondataavailable = (e) => chunks.push(e.data); rec.start(1000);
-    const levels = []; const lv = setInterval(() => levels.push(Math.round(this.djPlayer.level() * 1000) / 1000), 250);
-    this.dj.addEventListener('change', (e) => {
-      if (e.detail === 'mix') { const n = this.dj.next; mixes.push({ at: Math.round((performance.now() - t0) / 100) / 10, from: this.dj.cur?.track.genre, to: n?.track.genre, style: n?.plan.style, beats: n?.plan.beats, shift: n?.plan.shift, rate: Math.round((n?.plan.rate ?? 1) * 1000) / 1000, bpm: [this.dj.cur?.track.bpm, n?.track.bpm], keys: [this.dj.cur?.track.key, n?.track.key] }); }
+    const { dj, djPlayer: player } = this; const mixes = []; const notices = []; const jumps = []; const long = []; const levels = []; const t0 = performance.now(); const now = () => Math.round((performance.now() - t0) / 100) / 10;
+    new PerformanceObserver((l) => { for (const e of l.getEntries()) if (e.duration > 80) long.push([now(), Math.round(e.duration)]); }).observe({ entryTypes: ['longtask'] });
+    this.debug = true; const { djtestVoice = false, djtestAsk = '', djtestSeconds: secs = 200 } = await rm.info(); this.setCfg({ voice: djtestVoice, deezer: false, mashups: 'auto' }); this.showTab('dj');
+    await player.init(); await player.ctx.setSinkId({ type: 'none' }); // silent: only recorded
+    const dest = player.ctx.createMediaStreamDestination(); player.out.connect(dest);
+    const rec = new MediaRecorder(dest.stream, { mimeType: 'audio/webm;codecs=opus', audioBitsPerSecond: 192000 }); const chunks = []; rec.ondataavailable = (e) => chunks.push(e.data); rec.start(1000);
+    const lv = setInterval(() => levels.push(Math.round(player.level() * 1000) / 1000), 250);
+    // the kicks of both decks during a transition, read on the same audio frame: how far apart (ms)
+    let gaps = []; const beatOf = (S, sec) => S.grid.indexAt(sec - kickAt(S.kicks, sec)) - S.profile.i0;
+    player.addEventListener('pos', () => {
+      const n = dj.next; if (!n?.fired || n.plan.free) return; const { A, B, line } = n.plan; const [da, db] = [player.decks[dj.cur.deck], player.decks[n.deck]]; if (!da.playing || !db.playing) return;
+      const xa = beatOf(A, da.sec) - beatOf(A, line.a + kickAt(A.kicks, line.a)); const xb = beatOf(B, db.sec) - beatOf(B, line.b + kickAt(B.kicks, line.b)); gaps.push(((xa - xb) * 60000) / dj.bpmNow());
     });
-    // beats of both decks during a blend, read on the same audio frame: how far apart (ms)
-    const drift = []; let worst = 0; let samples = 0;
-    this.djPlayer.addEventListener('pos', (e) => {
-      const d = e.detail.filter((x) => x.playing && x.id && x.gain > 0.02);
-      if (d.length < 2) { if (worst || samples) { drift.push({ ms: Math.round(worst * 10) / 10, samples }); worst = 0; samples = 0; } return; }
-      const ph = d.map((x) => { const t = this.full(x.id); const p = 60 / t.bpm; return (((x.sec - (t.beatgrid?.firstBeat ?? 0)) / p) % 1 + 1) % 1; });
-      let diff = Math.abs(ph[0] - ph[1]); diff = Math.min(diff, 1 - diff);
-      worst = Math.max(worst, (diff * 60000) / this.dj.bpmNow()); samples++;
+    dj.addEventListener('notice', (e) => notices.push([now(), e.detail]));
+    dj.addEventListener('change', (e) => {
+      const n = dj.next;
+      if (e.detail === 'mix') { const { plan: p } = n; gaps = []; mixes.push({ at: now(), from: dj.cur.track.genre, to: n.track.genre, kind: `${p.kind} ${p.pre}+${p.post}`, lines: [r1(p.line.a), r1(p.line.b)], parts: `${p.from} → ${p.into}`, rate: Math.round(p.rate * 1000) / 1000, bpm: [r1(p.A.bpm), r1(p.B.bpm)], keys: [dj.cur.track.key, n.track.key], lufs: [r1(dj.cur.S.lufs ?? 0), r1(n.S.lufs ?? 0)], score: p.score, titles: `${dj.cur.track.title} → ${n.track.title}` }); }
+      if (e.detail === 'track') { const m = mixes.at(-1); if (m && gaps.length) m.gapMs = Math.round(Math.max(...gaps.map(Math.abs)) * 10) / 10; if (m) m.out = now(); }
+      if (e.detail === 'track' || (e.detail === 'state' && dj.state === 'playing')) skipSoon();
     });
-    await new Promise((r) => setTimeout(r, 1500)); await rm.devShot('idle.png');
-    { // the DJ's voice: Windows voices list, one line made into sound
-      const t1 = performance.now(); const vs = await this.voice.load();
-      let bytes = null; try { bytes = await rm.voice.say("Salut ! C'est ton DJ Remashed. On commence avec Night Drive.", null, 0); } catch (err) { console.log('voice error', err.message); }
-      const buf = bytes ? await this.djPlayer.ctx.decodeAudioData(bytes) : null;
-      console.log('djtest voice', JSON.stringify({ voices: vs.map((v) => `${v.name} ${v.lang}`), seconds: buf ? Math.round(buf.duration * 10) / 10 : 0, ms: Math.round(performance.now() - t1) }));
-    }
-    setTimeout(() => rm.devShot('playing.png'), 40000);
-    setTimeout(() => { this.showTab('work'); setTimeout(() => { rm.devShot('atelier.png'); this.showTab('dj'); }, 800); }, 50000);
-    this.djPlayer.timing = [];
-    const ok = await this.dj.start('');
-    const firstAt = Math.round(performance.now() - t0);
-    console.log('djtest timing', JSON.stringify(this.djPlayer.timing));
-    const secs = (await rm.info()).djtestSeconds || 200;
+    // 6 s of each track, then straight to its transition, as a listener in a hurry would
+    const skipSoon = () => { const { cur } = dj; let k = 0; const go = () => { if (dj.cur !== cur || dj.next?.fired || k++ > 40) return; const exit = dj.next?.plan.outAt; const at = player.now(cur.deck); const j = dj.next && dj.jump('mix'); if (j) jumps.push({ at: now(), from: r1(at), beats: j.beats, before: r1(exit - j.at) }); else setTimeout(go, 1000); }; setTimeout(go, 6000); };
+    await new Promise((r) => setTimeout(r, 800)); await rm.devShot('idle.png');
+    setTimeout(() => rm.devShot('playing.png'), 7000); setTimeout(() => { this.showTab('work'); setTimeout(() => { rm.devShot('atelier.png'); this.showTab('dj'); }, 800); }, 50000);
+    player.timing = []; const ok = await dj.start(djtestAsk); const firstMs = Math.round(performance.now() - t0); const first = player.timing.slice();
     await new Promise((r) => setTimeout(r, secs * 1000));
-    console.log('djtest: recording done');
-    clearInterval(lv); rec.stop(); await new Promise((r) => setTimeout(r, 1500));
-    await rm.devWrite('dj.webm', await new Blob(chunks).arrayBuffer());
-    const silent = levels.filter((x) => x < 0.003).length;
-    report.steps.push({ name: 'DJ on the real collection', ok: ok && mixes.length >= 4 && silent < 8, info: JSON.stringify({ firstSoundMs: firstAt, mixes, beatDriftMs: drift, silentQuarterSeconds: silent, levelsMin: Math.min(...levels.slice(8)), longTasks: long, played: this.dj.played.length, mem: Math.round((performance.memory?.usedJSHeapSize ?? 0) / 1e6) }) });
-    console.log('djtest: report ready');
-    this.dj.stop();
-    rm.smokeDone(report);
+    clearInterval(lv); rec.stop(); await new Promise((r) => setTimeout(r, 1500)); await rm.devWrite('dj.webm', await new Blob(chunks).arrayBuffer());
+    // silence counts from the first sound on
+    const silent = levels.slice(levels.findIndex((x) => x > 0.02)).filter((x) => x < 0.003).length; const info = { firstMs, first, mixes, notices, jumps, silentQuarterSeconds: silent, longTasks: long, played: dj.played.length, mem: Math.round((performance.memory?.usedJSHeapSize ?? 0) / 1e6) };
+    await rm.devWrite('report.json', new TextEncoder().encode(JSON.stringify({ ...info, levels }, null, 1)).buffer);
+    dj.stop(); rm.smokeDone({ steps: [{ name: 'DJ on the real collection', ok: ok && mixes.length >= 4 && silent < 8 && mixes.every((m) => !(m.gapMs > 5)), info: JSON.stringify(info) }] });
   }
 
   // ---------------------------------------------------------------- smoke (fake collection, made by the main process)
@@ -727,13 +714,14 @@ class App {
       await this.useMashup('trk-a', 'trk-b');
       const m = this.set.transitions['trk-a>trk-b'];
       const fadeClash = vocalClash({ ...m, style: 'fade' }, this.full('trk-a'), this.full('trk-b'), this.vocals('trk-a'), vB);
-      step('mashup in the set: entry on the first vocals, no vocal clash; a fade is checked for clashes', m.style === 'mashup' && Math.abs(m.inAt - 3.934) < 0.01 && vocalClash(m, this.full('trk-a'), this.full('trk-b'), this.vocals('trk-a'), vB) === 0 && typeof fadeClash === 'number' && !!this.setEl.querySelector('.tr.mashup'), `inAt ${m.inAt} · fade clash ${fadeClash}`);
+      step('mashup in the set: entry on the first vocals, no vocal clash; a fade is checked for clashes', m.style === 'mashup' && Math.abs(m.inAt - (8 * 60) / 152) < 0.01 && vocalClash(m, this.full('trk-a'), this.full('trk-b'), this.vocals('trk-a'), vB) === 0 && typeof fadeClash === 'number' && !!this.setEl.querySelector('.tr.mashup'), `inAt ${m.inAt} · fade clash ${fadeClash}`);
       // AI plan (the same path as Gemini's answer): a mashup b over a, a cut c; a mashup onto a track without stems is refused
       const req = await this.planRequest(true);
       const answer = JSON.stringify({ order: [0, 1, 2], transitions: [{ from: 0, to: 1, out: 'o1', in: 'v1', beats: 32, style: 'mashup', why: 'keys fit' }, { from: 1, to: 2, beats: 16, style: 'mashup', why: 'try' }] });
       const r = await this.applyPlan(answer, true);
       const t2 = this.set.transitions['trk-b>trk-c'];
       step('AI plan applied (mashup kept where both have stems, refused elsewhere)', /mashup/.test(req.prompt) && /Vocals of each track/.test(req.prompt) && r.mashups === 1 && this.set.transitions['trk-a>trk-b'].style === 'mashup' && t2.style === 'fade' && /stems manquants/.test(t2.why), `${req.prompt.length} chars · ${JSON.stringify(r)} · ${t2.why}`);
+      for (const p of [this.preview.player, this.djPlayer]) { await p.init(); await p.ctx.setSinkId({ type: 'none' }); } // nothing is heard on this computer
       const len = await this.preview.play('smoke', this.full('trk-a'), this.full('trk-b'), this.set.transitions['trk-a>trk-b'], this.details.get('trk-a'), this.details.get('trk-b'));
       await new Promise((res) => setTimeout(res, 700));
       const pd = this.preview.player.decks;
@@ -742,22 +730,31 @@ class App {
       const layersInfo = `${pd[0].layers} / ${pd[1].layers}`;
       this.preview.stop();
       step('mashup preview plays from the stems on the DJ decks (instrumental of one, vocals of the other, beat-matched, in key)', playing && len > 10, `layers ${layersInfo} · level ${lvl.toFixed(3)} · ${r1(len)} s`);
-      // the DJ: a request, the first track plays, the next one is planned, a transition on the beat, the set kept
-      this.showTab('dj');
-      this.dj.deezer = false; this.voice.enabled = false; this.dj.minPlay = 2; this.dj.maxPlay = 10; this.dj.margin = 2; this.dj.minDur = 10;
-      const started = await this.dj.start('surprends-moi');
-      await new Promise((res) => setTimeout(res, 600));
-      const first = this.dj.cur?.track;
-      const lvlDj = this.djPlayer.level();
-      step('DJ: a request starts the music, the next track and its transition are planned', started && this.dj.state === 'playing' && !!first && this.dj.queue.length >= 1 && !!this.dj.next?.plan && lvlDj > 0.005 && this.djView.el.textContent.includes(first.title) && /Night Drive|Golden Hour|No Stems Here/.test(this.dj.next.track.title),
-        `${first?.title} → ${this.dj.next?.track.title} (${this.dj.next?.plan.style}, exit ${r1(this.dj.next?.plan.outAt ?? -1)} s) · level ${lvlDj.toFixed(3)} · line « ${this.voice.onLine && this.djView.line.slice(0, 60)} »`);
-      const mixed = new Promise((res) => { const on = (e) => { if (e.detail === 'track') { this.dj.removeEventListener('change', on); res(true); } }; this.dj.addEventListener('change', on); setTimeout(() => res(false), 25000); });
-      await this.dj.skip();
-      const t0 = performance.now();
-      const ok = await mixed;
-      const second = this.dj.cur?.track;
-      const both = this.djPlayer.decks.filter((d) => d.playing).length;
-      step('DJ: Passer mixes into the next track on the beat, then plans the one after', ok && second && second.id !== first.id && this.dj.played.length === 2 && Object.keys(this.dj.plans).length === 1 && both >= 1, `${first.title} → ${second?.title} in ${Math.round(performance.now() - t0)} ms · ${JSON.stringify(Object.values(this.dj.plans)[0])}`);
+      // the DJ: a request, the first track plays, the next one is planned; a jump by hand, a mashup, Passer, the set kept
+      this.showTab('dj'); const { dj, djPlayer: player } = this; const all = this.tracks; this.tracks = all.filter((t) => t.id !== 'trk-c'); // the two with stems
+      dj.deezer = false; this.voice.enabled = false; Object.assign(dj, { minPlay: 10, maxPlay: 60, target: 28, margin: 2, minDur: 10 });
+      const wait = (what, ms) => new Promise((res) => { const on = (e) => { if (e.detail === what) { dj.removeEventListener('change', on); clearTimeout(t); res(true); } }; const t = setTimeout(() => { dj.removeEventListener('change', on); res(false); }, ms); dj.addEventListener('change', on); });
+      const started = await dj.start('Smoke One, plein de mashups'); for (let k = 0; k < 100 && !dj.next; k++) await new Promise((res) => setTimeout(res, 100));
+      const first = dj.cur?.track; const plan = dj.next?.plan; const lvlDj = player.level();
+      step('DJ: a request starts the music, the next track and its transition are planned on the blocks', started && dj.state === 'playing' && first?.id === 'trk-a' && dj.queue.length >= 1 && !!plan && lvlDj > 0.005 && this.djView.el.textContent.includes(first.title) && onLine(plan.A, plan.line.a) && onLine(plan.B, plan.line.b),
+        `${first?.title} → ${dj.next?.track.title} (${plan?.kind}, ${r1(plan?.line.a ?? -1)} s → ${r1(plan?.line.b ?? -1)} s) · level ${lvlDj.toFixed(3)}`);
+      // a part skipped: whole beats, the transition stays where it was
+      const { deck } = dj.cur; const waiting = dj.next.id; const [p0, c0] = [player.now(deck), player.ctx.currentTime]; const jumped = !this.djView.mixBtn.disabled && dj.jump('mix');
+      await new Promise((res) => setTimeout(res, 900));
+      const moved = player.now(deck) - p0 - (player.ctx.currentTime - c0); const beat = 60 / dj.cur.S.bpm;
+      step('DJ: a part of the track skipped by hand, in whole beats, up to the planned transition (which does not move)', !!jumped && jumped.beats >= 16 && Math.abs(moved - jumped.beats * beat) < 0.02 && jumped.at < plan.outAt && plan.outAt - jumped.at < 20 * beat && (dj.next.id === waiting && dj.next.plan === plan),
+        `${jumped?.beats} beats (${r1(moved)} s), lands ${r1(plan.outAt - (jumped?.at ?? 0))} s before the transition`);
+      const gaps = []; const beatOf = (S, sec) => S.grid.indexAt(sec - kickAt(S.kicks, sec)); // both tracks' beats, read on the same audio frame
+      const onPos = () => { const n = dj.next; if (!n?.fired) return; const [xa, xb] = [beatOf(n.plan.A, player.decks[deck].sec), beatOf(n.plan.B, player.decks[n.deck].sec)]; const d = (((xa - xb) % 1) + 1.5) % 1 - 0.5; gaps.push(Math.abs(d) * beat * 1000); };
+      player.addEventListener('pos', onPos);
+      const mixing = await wait('mix', 12000); const stems = player.decks.map((d) => d.layers?.join()).join(' / '); const lvlMix = (await new Promise((res) => setTimeout(res, 2000)), player.level());
+      const t0 = performance.now(); const ok = await wait('track', 25000); player.removeEventListener('pos', onPos); const second = dj.cur?.track;
+      step('DJ: the transition plays by itself: a mashup from the stems, both tracks on the same beat', mixing && ok && plan.kind === 'mashup' && stems === 'inst,vox / inst,vox' && lvlMix > 0.005 && gaps.length > 20 && Math.max(...gaps) < 3 && second?.id !== first.id && dj.played.length === 2 && dj.plans[`${first.id}>${second.id}`]?.style === 'mashup',
+        `${plan.kind} · layers ${stems} · level ${lvlMix.toFixed(3)} · beats apart ${Math.max(0, ...gaps).toFixed(2)} ms at most over ${gaps.length} readings · ${Math.round(performance.now() - t0)} ms`);
+      for (let k = 0; k < 100 && !dj.next; k++) await new Promise((res) => setTimeout(res, 100));
+      const far = dj.next?.plan.outAt; const track = wait('track', 30000); const t1 = performance.now(); await dj.skip(); const sooner = dj.next?.plan.outAt; const done = await track;
+      step('DJ: Passer mixes into the next track on the next block, then plans the one after', done && sooner <= far && onLine(dj.cur.S, dj.cur.from) && dj.played.length === 3 && Object.keys(dj.plans).length === 2, `${second?.title} → ${dj.cur?.track.title}: exit ${r1(far)} s → ${r1(sooner)} s, in ${Math.round(performance.now() - t1)} ms`);
+      this.tracks = all;
       const kept = await this.saveDjSet('Smoke DJ', this.dj.asSet(), this.dj.plans);
       const keptListed = this.sets.find((s) => s.id === kept?.id);
       step('DJ: the set is kept for Reboxed with the transitions it played', keptListed?.trackIds.length >= 2 && Object.keys(keptListed.transitions ?? {}).length === keptListed.trackIds.length - 1, `${keptListed?.trackIds.length} tracks`);
@@ -771,6 +768,9 @@ class App {
     rm.smokeDone({ steps });
   }
 }
+
+/** Is this time a block line of the track? */
+const onLine = (S, t) => S.blocks.some((b) => Math.abs(b.at - t) < 0.001 || Math.abs(b.end - t) < 0.001);
 
 function findNode(nodes, id) {
   for (const n of nodes ?? []) { if (n.id === id) return n; if (n.children) { const f = findNode(n.children, id); if (f) return f; } }

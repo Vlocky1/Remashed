@@ -1,12 +1,9 @@
 // The DJ, after Spotify's DJ: you say what you want ("du rawstyle qui monte", "surprends-moi") or tap a
-// vibe, and it plays your Reboxed collection for you, track after track, mixed on the beat: what comes
-// next (key, tempo, sound, genre, artists that go together, the energy you asked for) and how to go
-// there (a mashup when a voice fits, else a bass swap, a filter or a cut). Pure functions: the page,
-// the tests and the AI use the same rules.
+// vibe, and it plays your Reboxed collection for you, track after track: what may come next (key, tempo,
+// sound, genre, artists that go together, the energy you asked for). How to go there is in mix.js. Pure
+// functions: the page and the tests use the same rules.
 import { compatibleKeys } from './keys.js';
-import { toBeatgrid } from './beatgrid.js';
-import { mixPoints, musicEnd, snapBar } from './automix-ai.js';
-import { keyShift, tempoChange, mashupFit, mashupEntry, longestVocal, vibe } from './remash.js';
+import { tempoChange, mashupFit, vibe } from './remash.js';
 
 export const plain = (s) => String(s ?? '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
@@ -92,23 +89,27 @@ export function djPool(tracks, req, { min = 6, minDur = 60 } = {}) {
 
 const bpmNear = (bpm, [lo, hi]) => [bpm, bpm * 2, bpm / 2].some((b) => b >= lo && b <= hi);
 
+/** A title without its versions: "Popopop (X Remix)" and "Popopop - Extended" are the same song. */
+const songOf = (title) => plain(String(title ?? '').replace(/[([{].*$/, '')).trim() || plain(title);
+const sameSong = (a, b) => !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 5 && (a.startsWith(`${b} `) || b.startsWith(`${a} `))));
+
+const MAX_TEMPO = 6; // %: further apart, two tracks cannot play together
+
 /**
- * How good `b` is right after `cur` (0-100, or -1 = never): key, tempo, sound, genre, artists that go
- * together (Deezer), the energy asked for, a mashup within reach. ctx: {req, recentArtists: Set,
- * related: Set of plain artist names, stems: id -> {playable, vocals}, jitter: 0..1}.
+ * How good `b` is right after `cur` ({score (about 0-110), why}, or null = never): key, tempo, sound,
+ * genre, artists that go together (Deezer), the energy asked for, a mashup within reach. ctx: {req,
+ * recentArtists: Set, related: Set of plain artist names, stems: id -> {playable, vocals}, jitter: 0..1,
+ * anyTempo (even a tempo too far to be mixed)}.
  */
 export function nextScore(cur, b, ctx) {
-  if (!cur) return 50;
+  if (!cur) return { score: 50, why: [] };
   const tc = tempoChange(b.bpm, cur.bpm);
-  if (tc == null || Math.abs(tc) > 8) return -1;
+  if (!ctx.anyTempo && (tc == null || Math.abs(tc) > MAX_TEMPO)) return null;
   let s = 0; const why = [];
   const keys = compatibleKeys(cur.key);
-  if (b.key === cur.key) { s += 30; why.push('même tonalité'); } else if (keys.includes(b.key)) { s += 26; why.push('tonalité voisine'); } else {
-    const ks = keyShift(b.key, cur.key);
-    if (ks && Math.abs(ks.shift) <= 1) { s += 14; why.push('tonalité calée'); }
-  }
-  s += Math.round(20 * (1 - Math.abs(tc) / 8) ** 1.3);
-  if (Math.abs(tc) <= 1) why.push('même tempo');
+  if (b.key === cur.key) { s += 30; why.push('même tonalité'); } else if (keys.includes(b.key)) { s += 26; why.push('tonalité voisine'); }
+  s += Math.round(20 * Math.max(0, 1 - Math.abs(tc ?? 99) / 8) ** 1.3);
+  if (tc != null && Math.abs(tc) <= 1) why.push('même tempo');
   const v = vibe(cur, b);
   s += v == null ? 6 : Math.round(12 * v);
   const req = ctx.req ?? {};
@@ -127,32 +128,36 @@ export function nextScore(cur, b, ctx) {
     if (f.ok && f.score >= 60) { s += req.mashups === 'more' ? 18 : 6; why.push('mashup possible'); }
   }
   s += Math.round((ctx.jitter ?? 0) * 10);
-  return { score: clamp(s, 0, 100), why };
+  return { score: Math.max(0, s), why };
 }
 
 /**
- * The next tracks after `cur` (n of them), never one already played or queued. rnd: () => 0..1.
- * Returns [{track, score, why}].
+ * Every track that may follow `cur`, best first: [{track, score, why}]. not: ids never to propose, titles:
+ * the last ones played (another version of the same song waits). o: see nextScore.
  */
-export function pickNext(cur, pool, { played = new Set(), recent = [], req = {}, related = new Set(), stems = {}, n = 1, rnd = Math.random } = {}) {
-  const out = [];
-  const used = new Set(played);
-  if (cur) used.add(cur.id); // the track playing is never next
-  let a = cur;
-  const recentArtists = recent.slice(-3).map(plain);
+export function rankNext(cur, pool, { not = new Set(), titles = [], rnd = Math.random, ...o } = {}) {
+  const title = cur ? plain(cur.title) : null; const songs = titles.map(songOf); const out = [];
+  for (const b of pool) {
+    if (not.has(b.id) || (cur && (b.id === cur.id || plain(b.title) === title))) continue;
+    const r = nextScore(cur, b, { ...o, jitter: rnd() });
+    if (!r) continue;
+    if (songs.length) { const song = songOf(b.title); if (songs.some((x) => sameSong(x, song))) r.score = Math.max(0, r.score - 40); }
+    out.push({ track: b, ...r });
+  }
+  return out.sort((x, y) => y.score - x.score);
+}
+
+/**
+ * The next tracks after `cur` (n of them, each one chosen after the one before), never one already played
+ * or queued. recent, titles: the last artists and titles. rnd: () => 0..1. Returns [{track, score, why}].
+ */
+export function pickNext(cur, pool, { played = new Set(), recent = [], titles = [], req = {}, related = new Set(), stems = {}, n = 1, rnd = Math.random, anyTempo = false } = {}) {
+  const out = []; const not = new Set(played); if (cur) not.add(cur.id); let a = cur; const artists = recent.slice(-3).map(plain);
   for (let k = 0; k < n; k++) {
-    const ra = new Set([...recentArtists, ...out.map((x) => plain(x.track.artist))].slice(-3));
-    let best = null;
-    for (const b of pool) {
-      if (used.has(b.id) || (a && b.id === a.id)) continue;
-      if (a && plain(b.title) === plain(a.title)) continue;
-      const r = nextScore(a, b, { req, recentArtists: ra, related: k === 0 ? related : new Set(), stems, jitter: rnd() });
-      if (r === -1) continue;
-      const score = typeof r === 'number' ? r : r.score;
-      if (!best || score > best.score) best = { track: b, score, why: r.why ?? [] };
-    }
+    const recentArtists = new Set([...artists, ...out.map((x) => plain(x.track.artist))].slice(-3));
+    const best = rankNext(a, pool, { not, titles: [...titles, ...out.map((x) => x.track.title)], recentArtists, req, related: k === 0 ? related : new Set(), stems, rnd, anyTempo })[0];
     if (!best) break;
-    out.push(best); used.add(best.track.id); a = best.track;
+    out.push(best); not.add(best.track.id); a = best.track;
   }
   return out;
 }
@@ -167,126 +172,4 @@ export function pickFirst(pool, req, { rnd = Math.random, played = new Set() } =
   const at = req.energy === 'up' ? 0.2 : req.energy === 'down' ? 0.8 : 0.5;
   const i = clamp(Math.round(at * (withE.length - 1) + (rnd() - 0.5) * withE.length * 0.3), 0, withE.length - 1);
   return withE[i].t;
-}
-
-/** Tempo ratio to play a track at `bpm` (half / double time counted). */
-export function rateFor(trackBpm, bpm) {
-  if (!(trackBpm > 0) || !(bpm > 0)) return 1;
-  let r = bpm / trackBpm;
-  while (r > 1.5) r /= 2;
-  while (r < 0.75) r *= 2;
-  return r;
-}
-
-/**
- * When the outgoing track `a` (entered at `from` s) should leave: a phrase start, after at least
- * `minPlay` s of it, before `maxPlay` s, leaving `blend` s of music; the outro first.
- */
-export function exitPoint(a, phrases, from, blend, { minPlay = 75, maxPlay = 200 } = {}) {
-  const g = toBeatgrid(a.beatgrid);
-  const end = musicEnd(a, phrases) - blend;
-  const lo = from + minPlay; const hi = Math.min(end, from + maxPlay);
-  const pts = mixPoints(a, phrases).out.map((p) => p.at);
-  for (const p of phrases) pts.push(p.start);
-  const ok = [...new Set(pts.map((x) => Math.round(x * 1000) / 1000))].filter((x) => x >= lo && x <= hi).sort((x, y) => x - y);
-  const outro = phrases.find((p) => p.label === 'OUTRO' && p.start >= lo && p.start <= hi);
-  if (outro) return g ? snapBar(g, outro.start) : outro.start;
-  if (ok.length) { const target = from + (minPlay + maxPlay) / 2; return ok.reduce((x, y) => (Math.abs(y - target) < Math.abs(x - target) ? y : x)); }
-  // no phrase in the window: a bar near the middle of the window, or as late as possible
-  const t = clamp(from + (minPlay + maxPlay) / 2, Math.min(lo, end), Math.max(Math.min(hi, end), 0));
-  return g ? snapBar(g, t) : t;
-}
-
-/** Where `b` comes in for a blend: its first bar (or an intro phrase start), on a bar. */
-export function entryPoint(b, phrases) {
-  const p = mixPoints(b, phrases).in;
-  return p[0]?.at ?? 0;
-}
-
-/**
- * How to go from `a` to `b`. A, B: {phrases, stems: {playable, vocals}}. opts: {from (s, where a came in),
- * bpm (the tempo playing now), mashups: 'more' | 'none' | null, lastStyles: [..]}.
- * Returns {style, outAt, inAt, beats, blend (s at bpm), shift (semitones for b), rate (for b), why, fit}.
- */
-export function planTransition(a, b, A, B, { from = 0, bpm = a.bpm, mashups = null, lastStyles = [], minPlay = 75, maxPlay = 200 } = {}) {
-  const ga = toBeatgrid(a.beatgrid); const gb = toBeatgrid(b.beatgrid);
-  const rate = rateFor(b.bpm, bpm);
-  const beatSec = 60 / (bpm || a.bpm || 120);
-  const pa = A?.phrases ?? []; const pb = B?.phrases ?? [];
-  const tc = tempoChange(b.bpm, a.bpm);
-  const why = [];
-  // a mashup: b's vocals over a's instrumental, then b takes over
-  const canMash = mashups !== 'none' && A?.stems?.playable && B?.stems?.playable && ga && gb;
-  const recentMash = lastStyles.slice(-2).includes('mashup');
-  if (canMash && !(recentMash && mashups !== 'more')) {
-    const fit = mashupFit(a, b, A.stems.vocals, B.stems.vocals);
-    const need = mashups === 'more' ? 55 : 68;
-    if (fit.ok && fit.score >= need) {
-      const entry = mashupEntry(b, B.stems.vocals);
-      const sung = longestVocal(B.stems.vocals, b.bpm);
-      const beats = sung && sung.bars >= 16 ? 64 : 32;
-      const blend = beats * beatSec;
-      const outAt = exitPoint(a, pa, from, blend, { minPlay, maxPlay });
-      if (entry && outAt != null) {
-        why.push(`la voix de « ${b.title} » sur l'instru de « ${a.title} »`);
-        return { style: 'mashup', outAt, inAt: entry.at, beats, blend, shift: fit.shift ?? 0, rate, why, fit: fit.score };
-      }
-    }
-  }
-  // tempo or genre too far apart: a cut on the bar
-  if (!ga || !gb || tc == null || Math.abs(tc) > 6) {
-    const beats = 4; const blend = beats * beatSec;
-    return { style: 'cut', outAt: exitPoint(a, pa, from, blend, { minPlay, maxPlay }), inAt: entryPoint(b, pb), beats, blend, shift: 0, rate: ga && gb ? rate : 1, why: ['coupure sur la mesure'] };
-  }
-  // a blend: the bass swaps half way; now and then a filter on the way out
-  const ks = keyShift(b.key, a.key);
-  const shift = ks && !compatibleKeys(a.key).includes(b.key) && Math.abs(ks.shift) <= 1 ? ks.shift : 0;
-  const style = lastStyles.at(-1) !== 'filter' && (energyOf(b) ?? 0) > (energyOf(a) ?? 0) + 0.05 ? 'filter' : 'bass_swap';
-  const beats = 32; const blend = beats * beatSec;
-  const outAt = exitPoint(a, pa, from, blend, { minPlay, maxPlay });
-  why.push(style === 'filter' ? 'filtre sur la sortie' : 'échange des basses');
-  if (shift) why.push(`tonalité ${shift > 0 ? '+' : ''}${shift}`);
-  return { style, outAt, inAt: entryPoint(b, pb), beats, blend, shift, rate, why };
-}
-
-/**
- * The gain moves of a transition, in seconds from its start (when `a` reaches outAt):
- * [{deck: 'a' | 'b', param, to, at, dur}]. param: gain, bass, hp, vox, inst, full.
- */
-export function transitionMoves(plan) {
-  const L = plan.blend; const beat = L / plan.beats;
-  switch (plan.style) {
-    case 'mashup': return [
-      { deck: 'a', param: 'vox', to: 0, at: 0, dur: beat },        // a's own voice leaves
-      { deck: 'b', param: 'inst', to: 0, at: 0, dur: 0 },          // b comes in: its voice only
-      { deck: 'b', param: 'vox', to: 1, at: 0, dur: beat / 2 },
-      { deck: 'b', param: 'inst', to: 1, at: L - 2 * beat, dur: 2 * beat }, // then its own music
-      { deck: 'a', param: 'gain', to: 0, at: L - 2 * beat, dur: 2 * beat },
-    ];
-    case 'fade': return [
-      { deck: 'b', param: 'gain', to: 0, at: 0, dur: 0 },
-      { deck: 'b', param: 'gain', to: 1, at: 0, dur: L },
-      { deck: 'a', param: 'gain', to: 0, at: 0, dur: L },
-    ];
-    case 'cut': return [
-      { deck: 'a', param: 'gain', to: 0, at: 0, dur: beat },
-    ];
-    case 'filter': return [
-      { deck: 'b', param: 'gain', to: 0, at: 0, dur: 0 },
-      { deck: 'b', param: 'bass', to: 0, at: 0, dur: 0 },
-      { deck: 'b', param: 'gain', to: 1, at: 0, dur: L / 2 },
-      { deck: 'a', param: 'hp', to: 0.6, at: 0, dur: L - beat },
-      { deck: 'a', param: 'bass', to: 0, at: L / 2, dur: beat },
-      { deck: 'b', param: 'bass', to: 1, at: L / 2, dur: beat },
-      { deck: 'a', param: 'gain', to: 0, at: L * 0.75, dur: L / 4 },
-    ];
-    default: return [ // bass swap
-      { deck: 'b', param: 'gain', to: 0, at: 0, dur: 0 },
-      { deck: 'b', param: 'bass', to: 0, at: 0, dur: 0 },
-      { deck: 'b', param: 'gain', to: 1, at: 0, dur: L / 2 },
-      { deck: 'a', param: 'bass', to: 0, at: L / 2, dur: beat / 2 },
-      { deck: 'b', param: 'bass', to: 1, at: L / 2, dur: beat / 2 },
-      { deck: 'a', param: 'gain', to: 0, at: L / 2, dur: L / 2 },
-    ];
-  }
 }
